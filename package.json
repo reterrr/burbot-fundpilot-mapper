@@ -1,0 +1,18 @@
+{
+  "name": "burbot-fundpilot-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Playwright browser agent for FundPilot form discovery and automation.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/discover.mjs",
+    "discover": "node src/discover.mjs",
+    "browser:install": "playwright install chromium"
+  },
+  "dependencies": {
+    "playwright": "1.65.1"
+  }
+}
