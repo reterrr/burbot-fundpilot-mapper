@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "revision": 17,
+  "objects": [
+    {
+      "id": "operator-a",
+      "type": "operator",
+      "sourceUrl": "https://operator-a.example.test/about",
+      "values": {
+        "name": "Przykładowy operator A",
+        "nip": "PL 012-345-67-89",
+        "website": "https://operator-a.example.test/",
+        "email": "legacy@operator-a.example.test"
+      }
+    },
+    {
+      "id": "operator-a-alias",
+      "type": "operator",
+      "importKey": "operator-a-import",
+      "values": {
+        "name": "przykładowy operator a",
+        "nip": "0123456789"
+      }
+    },
+    {
+      "id": "operator-b",
+      "type": "operator",
+      "values": {
+        "name": "Przykładowy operator B",
+        "nip": "9876543210"
+      }
+    },
+    {
+      "id": "project-demo",
+      "type": "project",
+      "values": {
+        "name": "Przykładowy projekt szkoleniowy",
+        "number": "DEMO.01",
+        "type": "B2B",
+        "status": "AKTYWNY",
+        "documents_url": "https://project.example.test/documents"
+      }
+    },
+    {
+      "id": "round-demo",
+      "type": "recruitment",
+      "sourceUrl": "https://operator-a.example.test/rounds/demo",
+      "values": {
+        "external_number": "Nabór przykładowy 1",
+        "source_number": "DEMO/N/01",
+        "sequence_number": 1,
+        "year": 2027,
+        "project_id": "project-demo",
+        "status": "OGLOSZONY",
+        "dataRozpoczeciaOd": "2027-01-11",
+        "godzinaRozpoczecia": "09:15",
+        "dataZakonczeniaDo": "2027-01-28",
+        "godzinaZakonczenia": "16:30",
+        "statusZakonczenia": "Do wyczerpania środków",
+        "powodStatusu": "Limit środków",
+        "continuous": false,
+        "eligible_entities": "Mikroprzedsiębiorstwa",
+        "funding_conditions": "Dofinansowanie zależy od kategorii wnioskodawcy.",
+        "application_instructions": "Wniosek w systemie operatora.",
+        "urlOgloszenia": "https://operator-a.example.test/rounds/demo"
+      }
+    },
+    {
+      "id": "round-planned",
+      "type": "nabor",
+      "values": {
+        "external_number": "Nabór planowany",
+        "project_id": "project-demo",
+        "operator_id": "operator-b",
+        "status": "PLANOWANY",
+        "planned_start_low_date": "2027-02-01",
+        "planned_start_ceil_date": "2027-02-15",
+        "planned_end_low_year": 2027,
+        "planned_end_low_quarter": 2,
+        "planned_end_ceil_year": 2027,
+        "planned_end_ceil_quarter": 3,
+        "planowanyStartTydzien": 2
+      }
+    }
+  ],
+  "rules": [
+    { "id": "synthetic-rule", "objectId": "round-demo", "sampleValue": "synthetic-selector-only-marker" }
+  ],
+  "operatorAssignments": [
+    { "id": "assignment-proj-a", "objectId": "project-demo", "operatorId": "operator-a", "operatorType": "GLOWNY" },
+    { "id": "assignment-proj-b", "objectId": "project-demo", "operatorId": "operator-b", "operatorType": "DODATKOWY" },
+    { "id": "assignment-round-a", "objectId": "round-demo", "operatorId": "operator-a-alias", "operatorType": "GLOWNY" },
+    { "id": "assignment-round-b", "objectId": "round-demo", "operatorId": "operator-b", "operatorType": "DODATKOWY" }
+  ],
+  "operatorContacts": [
+    { "id": "contact-primary", "objectId": "operator-a", "kind": "EMAIL", "variant_no": 1, "value": "kontakt@operator-a.example.test" },
+    { "id": "contact-alias", "objectId": "operator-a-alias", "kind": "PHONE", "variant_no": 1, "value": "+48 000 000 101" }
+  ],
+  "serviceCategories": [
+    { "id": "service-training", "objectId": "project-demo", "label": "Szkolenia" }
+  ],
+  "financingRules": [
+    {
+      "id": "funding-micro",
+      "objectId": "round-demo",
+      "company_size": "MICRO",
+      "applicant_category": "ENTERPRISE",
+      "variant_no": 1,
+      "service_category_id": "service-training",
+      "refund_percent_min": 65,
+      "refund_percent_max": 80,
+      "refund_percent_standard": 75,
+      "own_contribution_form": "WAGES",
+      "own_contribution_percent_min": 20,
+      "max_amount_pln": 50000,
+      "max_per_person_pln": 5000,
+      "max_service_value_pln": 60000,
+      "max_refund_standard_pln": 40000,
+      "notes": "Dla wskazanego rodzaju szkolenia.",
+      "manual_calculation_required": true
+    },
+    {
+      "id": "funding-ngo",
+      "objectId": "round-demo",
+      "company_size": "NGO",
+      "variant_no": 1,
+      "refund_percent": 85,
+      "own_contribution_form": "CASH",
+      "max_per_person_pln": 0
+    }
+  ],
+  "geographies": [
+    { "id": "geo-include", "objectId": "project-demo", "operatorId": "operator-a", "type": "WOJEWODZTWO", "role": "OBEJMUJE", "name": "lubuskie", "terytCode": "08" },
+    { "id": "geo-exclude", "objectId": "round-demo", "operatorId": "operator-b", "type": "POWIAT", "role": "WYKLUCZA", "name": "rzeszowski", "terytCode": "1816" },
+    { "id": "geo-nuts", "objectId": "round-planned", "operatorId": "operator-b", "type": "PODREGION", "role": "OBEJMUJE", "name": "Przykładowy podregion", "terytCode": null, "nutsCode": "PL821" }
+  ],
+  "fileSources": [
+    {
+      "id": "file-demo",
+      "objectId": "project-demo",
+      "fileType": "DOCX",
+      "url": "https://project.example.test/files/demo.docx",
+      "name": "demo.docx",
+      "display_name": "Wzór przykładowy",
+      "sourcePageUrl": "https://project.example.test/documents",
+      "addedAt": "2026-12-01T10:00:00Z",
+      "has_fields": true,
+      "client_requirement": "Warunkowy",
+      "signature_requirement": "Wymagany podpisany plik"
+    }
+  ],
+  "documentRequirements": [
+    {
+      "id": "requirement-form",
+      "objectId": "round-demo",
+      "label": "Wzór zgłoszenia",
+      "purpose": "Zgłoszenie do przykładowego naboru",
+      "requirement": "CONDITIONAL",
+      "condition": "Gdy wniosek składa pełnomocnik.",
+      "fulfillment_mode": "OPERATOR_TEMPLATE",
+      "signature_requirement": "REQUIRED_FILE",
+      "original_file_source_id": "file-demo",
+      "source_file_source_ids": ["file-demo"],
+      "source_url": "https://operator-a.example.test/rounds/demo",
+      "source_description": "Materiały dla wnioskodawców",
+      "version_label": "demo v2"
+    },
+    {
+      "id": "requirement-info",
+      "objectId": "round-demo",
+      "label": "Informacja o wymaganiach",
+      "purpose": "Materiał informacyjny",
+      "requirement": "INFORMATIONAL",
+      "fulfillment_mode": "WITHOUT_OPERATOR_TEMPLATE",
+      "signature_requirement": "NOT_REQUIRED",
+      "source_file_source_ids": ["file-demo"]
+    },
+    {
+      "id": "requirement-proof",
+      "objectId": "round-demo",
+      "label": "Potwierdzenie uczestnictwa",
+      "purpose": "Rozliczenie udziału",
+      "requirement": "REQUIRED",
+      "fulfillment_mode": "WITHOUT_OPERATOR_TEMPLATE",
+      "signature_requirement": "EXTERNAL_OPERATOR",
+      "delivery_stage": "Rozliczenie",
+      "responsibility": "CLIENT",
+      "required_evidence": "Potwierdzenie pobrane z systemu operatora."
+    }
+  ]
+}

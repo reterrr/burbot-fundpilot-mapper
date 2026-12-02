@@ -1,2 +1,14 @@
-.auth
-.idea
+.auth/
+.idea/
+node_modules/
+.env
+.env.*
+migration-output/
+downloads/
+source-documents/
+downloaded-source-documents/
+snapshots/
+state.json
+*-state.json
+*.snapshot.json
+*.sqlite*

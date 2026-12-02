@@ -1,9 +1,6 @@
-# Playwright 1.65.1 matches the version pinned in package-lock.json.
-# Includes Chromium and required OS packages.
-FROM mcr.microsoft.com/playwright:v1.65.1-noble
+FROM node:24-bookworm-slim
 
-ENV NODE_ENV=production \
-    HEADLESS=1
+ENV NODE_ENV=production
 
 WORKDIR /app
 
@@ -12,8 +9,7 @@ RUN npm ci --omit=dev --no-audit --no-fund
 
 COPY src/ ./src/
 
-# Keep the automation session outside the image and away from source control.
-RUN mkdir -p /app/.auth && chown -R pwuser:pwuser /app
-USER pwuser
+RUN chmod -R a+rX /app && chown node:node /app
+USER node
 
-CMD ["npm", "run", "discover"]
+CMD ["npm", "run", "migration:plan"]
