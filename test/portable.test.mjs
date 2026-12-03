@@ -21,7 +21,7 @@ test("native objects, row-local identities, attachments and evidence survive pla
   assert.deepEqual(plan.provenance, input);
   assert.deepEqual(plan.serviceCategories.map((row) => row.importKey).sort(), ["counselling", "training"]);
   const find = (type) => plan.operations.find((row) => row.entityType === type);
-  const geography = find("GEOGRAPHY").payload;
+  const geography = plan.operations.find((row) => row.entityType === "GEOGRAPHY" && row.payload.role === "OBEJMUJE").payload;
   assert.equal(geography.name, "powiat zgorzelecki");
   assert.equal(geography.terytCode, "0225");
   assert.equal(geography.operatorId, "arleg-fixture");
@@ -62,7 +62,8 @@ test("duplicate source keys and unrepresentable ranges remain explicit", async (
   assert.ok(plan.retainedFields.some((r) => r.field === "some_new_list"));
   const funding = plan.operations.find((r) => r.entityType === "FUNDING_VARIANT");
   const mapping = mapOperation(funding, new Map());
-  assert.equal(mapping.fields.rate, undefined);
+  assert.equal(mapping.fields.rate, 70);
+  assert.equal(mapping.conversion.universallyApplicable, false);
   assert.equal(mapping.blocking[0].code, "FUNDING_RATE_UNREPRESENTABLE");
   assert.ok(mapping.unsupported.some((r) => r.field === "unmapped_cap"));
 });

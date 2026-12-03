@@ -1,4 +1,5 @@
 import { valuesDiffer } from "../migration/mapping.mjs";
+import { geographicName } from "../migration/geography-mapping.mjs";
 import { fingerprint, MigrationError, normalized, supplied } from "../migration/support.mjs";
 import { ambiguous, found, missing } from "./identities.mjs";
 import { PATH, button, labeled, link, navigate, numericId, populate, readControls, selectOptions,
@@ -49,6 +50,53 @@ function applicantKey(option) {
     ?? option.value;
 }
 const geographyLabel = { OBEJMUJE: "Obszar kwalifikowalności", WYKLUCZA: "Wykluczone obszary" };
+
+function optionalLoss(request, field) {
+  if (!request.runtimeLosses?.some((loss) => loss.field === field)) request.runtimeLosses?.push({
+    code: "OPTIONAL_TARGET_CONTROL_UNAVAILABLE", field,
+    message: "Pole opcjonalne nie przyjmuje tej wartości w aktualnym formularzu. Zachowano oryginał w raporcie.",
+  });
+}
+
+async function availableFields(scope, controls, fields, request, report = true) {
+  const selected = { ...fields };
+  for (const field of request.optional ?? []) {
+    if (!supplied(fields[field]) || !Object.hasOwn(controls, field)) continue;
+    const control = controls[field](scope).filter({ visible: true });
+    let supported = false;
+    if (await control.count() === 1) {
+      supported = await control.evaluate((element, value) => {
+        if (element.value === value) return true;
+        if (element.disabled || element.readOnly) return false;
+        if (element.tagName === "SELECT") return [...element.options].some((option) =>
+          option.value === value && !option.disabled && !option.closest("optgroup")?.disabled);
+        if (element.type === "datetime-local") {
+          const probe = element.cloneNode();
+          probe.value = value;
+          return !!probe.value && probe.validity.valid;
+        }
+        return element.maxLength == null || element.maxLength < 0 || value.length <= element.maxLength;
+      }, String(fields[field]));
+    }
+    if (supported) continue;
+    delete selected[field];
+    if (report) optionalLoss(request, field);
+  }
+  return selected;
+}
+
+function usableSavedFields(payload, values, request) {
+  const fields = { ...payload };
+  for (const key of request.optional ?? []) if (Object.hasOwn(fields, key) && !Object.hasOwn(values, key)) delete fields[key];
+  return fields;
+}
+
+function recordOmitted(proposal, selected, request) {
+  for (const field of Object.keys(proposal)) if (!Object.hasOwn(selected, field)) {
+    optionalLoss(request, field);
+    delete request.payload[field];
+  }
+}
 
 function docsControls(round, index) {
   return {
@@ -161,9 +209,7 @@ async function variants(scope) {
 
 function chipMatches(text, fields) {
   const match = String(text).match(/^\s*(.+?)\s*\(([^()]+)\)\s*$/u);
-  const comparableName = (name) => normalized(name).replace(/^(?:powiat|województwo|gmina|podregion) /u, "");
-  return match && match[2].trim().toUpperCase() === fields.code &&
-    comparableName(match[1]) === comparableName(fields.name);
+  return match && match[2].trim() === fields.code && geographicName(match[1]) === geographicName(fields.name);
 }
 
 async function selectedGeography(input, fields) {
@@ -172,10 +218,10 @@ async function selectedGeography(input, fields) {
     for (let group = element.parentElement; group; group = group.parentElement) {
       if (group.querySelectorAll('input[aria-label*="obszar" i], input[placeholder*="obszar" i]').length > 1 ||
           group.querySelectorAll('input[type="text"], input:not([type])').length > 1) break;
-      const chips = [...group.querySelectorAll('[data-teryt], [data-nuts], button[aria-label^="Usuń"]')]
+      const chips = [...group.querySelectorAll('[data-teryt], button[aria-label^="Usuń"]')]
         .filter((node) => !node.closest('[role="listbox"]') && node.getClientRects().length);
-      if (chips.length) return chips.map((node) => node.dataset.teryt || node.dataset.nuts
-        ? (node.dataset.name ?? node.textContent) + " (" + (node.dataset.teryt ?? node.dataset.nuts) + ")"
+      if (chips.length) return chips.map((node) => node.dataset.teryt
+        ? (node.dataset.name ?? node.textContent) + " (" + node.dataset.teryt + ")"
         : (node.getAttribute("aria-label") ?? "").replace(/^Usuń(?: obszar)?\s+/iu, ""));
     }
     return [];
@@ -232,23 +278,32 @@ export async function inspectDetail(page, request, entry, origin) {
   switch (operation.entityType) {
     case "RECRUITMENT_CONDITIONS": {
       await conditions(page, request, origin);
-      const fields = { ...payload, programId: context.project.id };
+      const fields = { ...await availableFields(page, conditionsControls, payload, request, false), programId: context.project.id };
       const actual = await readControls(page, conditionsControls);
       const diff = valuesDiffer(fields, actual);
       const target = { ...context.round, scope: context.round.id };
-      if (!diff.length) return found(target);
+      if (!diff.length) {
+        recordOmitted(payload, fields, request);
+        return found(target);
+      }
       // A conditions form belongs to the round already. Fill missing/default fields only on owned drafts.
       if (entry?.lastAppliedFingerprint || diff.some((field) =>
         supplied(actual[field]) && actual[field] !== "unknown" &&
-          !["program", "official", "programId"].includes(field))) return found(target, diff);
+          !["program", "official", "programId"].includes(field))) {
+        recordOmitted(payload, fields, request);
+        return found(target, diff);
+      }
       return missing({ canWrite: context.round.owned === true, reason: "EXISTING_CONDITIONS_REVIEW" });
     }
     case "FUNDING_VARIANT": {
       await conditions(page, request, origin);
       const rows = await variants(page);
-      const exact = rows.filter((row) => !valuesDiffer(payload, row).length);
+      const exact = rows.filter((row) => !valuesDiffer(usableSavedFields(payload, row, request), row).length);
       const target = selectionKey(request, origin, "funding", payload);
-      if (exact.length === 1) return found(target);
+      if (exact.length === 1) {
+        recordOmitted(payload, usableSavedFields(payload, exact[0], request), request);
+        return found(selectionKey(request, origin, "funding", request.payload));
+      }
       if (exact.length > 1) return ambiguous([target], "Several saved variants match these terms in the same recruitment.");
       if (entry?.target) return found(target, ["variant"]);
       return missing();
@@ -257,9 +312,14 @@ export async function inspectDetail(page, request, entry, origin) {
       await conditions(page, request, origin);
       const input = textControl(page, geographyLabel[payload.role]);
       await input.waitFor();
-      return await selectedGeography(input, payload)
-        ? found(selectionKey(request, origin, "geography", [payload.role, payload.code]))
-        : missing();
+      if (await selectedGeography(input, payload)) {
+        return found(selectionKey(request, origin, "geography", [payload.role, payload.code]));
+      }
+      const count = await geographyOptions(page, input, payload).then((options) => options.length)
+        .finally(() => input.fill(""));
+      return count === 1 ? missing() : missing({ canWrite: false, reason: "GEOGRAPHY_OPTION_UNCONFIRMED",
+        problem: { code: "GEOGRAPHY_OPTION_UNCONFIRMED",
+          message: "Autouzupełnianie FundPilot nie potwierdziło jednej opcji o tej nazwie i kodzie TERYT." } });
     }
     case "PHYSICAL_FILE": {
       const scope = await openDocuments(page, request, origin);
@@ -267,6 +327,7 @@ export async function inspectDetail(page, request, entry, origin) {
       const exact = files.filter(({ name }) => normalized(name) === normalized(asset.name));
       const possible = files.filter(({ name }) => normalized(name) === normalized(operation.payload.name));
       if (exact.length === 1 && (exact[0].sha256?.toLowerCase() === asset.sha256 ||
+          request.verifiedFileIds?.includes(exact[0].id) ||
           entry?.fileArtifact?.sha256 === asset.sha256 && (entry.target?.id === exact[0].id || entry.pending))) {
         // A digest-derived filename corroborates a scoped write checkpoint.
         const unsupported = Object.keys(payload).map((field) => ({ code: "UPLOAD_METADATA_NOT_READABLE",
@@ -286,9 +347,20 @@ export async function inspectDetail(page, request, entry, origin) {
       const scope = await openDocuments(page, request, origin);
       const rows = await listDocuments(page, scope, context.round.id);
       const sameName = rows.filter((r) => normalized(r.values.label) === normalized(payload.label));
-      const exact = sameName.filter((r) => !valuesDiffer(payload, r.values).length);
+      const exact = [];
+      for (const row of sameName) {
+        const controls = docsControls(context.round.id, row.id);
+        const unscoped = Object.fromEntries(Object.keys(documentFields).map((field) => [field, controls[field]]));
+        const main = await availableFields(page, unscoped, payload, request, false);
+        const scoped = Object.fromEntries(["condition", "stage", "responsibility", "evidence"].map((key) => [key, controls[key]]));
+        const fields = await availableFields(documentScope(row.label), scoped, main, request, false);
+        if (!valuesDiffer(fields, row.values).length) exact.push(fields);
+      }
       const target = selectionKey(request, origin, "document", [payload.label, payload.mode, payload.originalFile]);
-      if (exact.length === 1 && sameName.length === 1) return found(target);
+      if (exact.length === 1 && sameName.length === 1) {
+        recordOmitted(payload, exact[0], request);
+        return found(target);
+      }
       if (sameName.length === 1 && entry?.target?.id === target.id) {
         return found(target, valuesDiffer(payload, sameName[0].values));
       }
@@ -316,7 +388,8 @@ export async function linkRoundProject(page, target, request, origin, submit) {
   await submit(draftSave(page));
 }
 
-async function configureVariant(page, payload) {
+async function configureVariant(page, request) {
+  const { payload } = request;
   let service;
   const groups = page.getByRole("group", { name: groupName });
   const count = await groups.count();
@@ -337,27 +410,39 @@ async function configureVariant(page, payload) {
   if (applicants.length !== 1) {
     throw new MigrationError("APPLICANT_CATEGORY_UNSUPPORTED", "FundPilot has no unique option for the source applicant category.");
   }
-  await populate(group, variantControls, { ...payload, service, applicant: applicants[0].value });
+  const selected = await availableFields(group, variantControls, { ...payload, service, applicant: applicants[0].value }, request);
+  recordOmitted(payload, selected, request);
+  await populate(group, variantControls, selected);
 }
 
-async function addGeography(page, fields) {
-  const input = textControl(page, geographyLabel[fields.role]);
+async function geographyOptions(page, input, fields) {
   await input.fill(fields.name);
   const candidates = page.getByRole("button", { name: new RegExp(
     "\\(" + fields.code + "\\)$", "u",
   ) }).filter({ visible: true });
-  await candidates.first().waitFor();
+  try { await candidates.first().waitFor({ timeout: 3_000 }); }
+  catch (error) {
+    if (error.name === "TimeoutError") return [];
+    throw error;
+  }
   const exact = [];
   for (const candidate of await candidates.all()) {
     const name = await candidate.getAttribute("aria-label") ?? await candidate.innerText();
     if (chipMatches(name, fields)) exact.push(candidate);
   }
-  if (exact.length !== 1) throw new MigrationError("GEOGRAPHY_OPTION_AMBIGUOUS", "The autocomplete did not return one matching name and code.");
+  return exact;
+}
+
+async function addGeography(page, fields) {
+  const input = textControl(page, geographyLabel[fields.role]);
+  const exact = await geographyOptions(page, input, fields);
+  if (exact.length !== 1) throw new MigrationError("GEOGRAPHY_OPTION_UNCONFIRMED", "The autocomplete did not return one matching name and code.");
   await exact[0].click();
   await until(() => selectedGeography(input, fields), "The selected geographic chip could not be verified.");
 }
 
-async function addDocument(page, scope, round, fields) {
+async function addDocument(page, scope, round, request) {
+  const fields = request.payload;
   const known = new Set((await listDocuments(page, scope, round)).map((r) => r.id));
   await button(scope, "Dodaj dokument").click();
   const row = await until(async () => {
@@ -367,9 +452,12 @@ async function addDocument(page, scope, round, fields) {
   const controls = docsControls(round, row.id);
   const { condition, stage, responsibility, evidence, ...primary } = fields;
   // Mode and requirement determine which controls are mounted.
-  const order = { label: primary.label, requirement: primary.requirement, mode: primary.mode, ...primary };
-  await populate(page, controls, order);
-  await populate(documentScope(row.label), controls, { condition, stage, responsibility, evidence });
+  await populate(page, controls, { label: primary.label, requirement: primary.requirement, mode: primary.mode });
+  const main = await availableFields(page, controls, primary, request);
+  const extra = await availableFields(documentScope(row.label), controls, { condition, stage, responsibility, evidence }, request);
+  recordOmitted(fields, { ...main, ...extra }, request);
+  await populate(page, controls, main);
+  await populate(documentScope(row.label), controls, extra);
 }
 
 const mime = {
@@ -394,7 +482,9 @@ async function upload(page, scope, request, submit) {
   const queueKey = request.asset.name.slice(0, 20);
   const queued = (prefix) => labeled(scope, new RegExp("^" + prefix + " " + queueKey, "iu"));
   const controls = { purpose: () => queued("Cel"), hasFields: () => queued("Pola") };
-  await populate(scope, controls, request.payload);
+  const fields = await availableFields(scope, controls, request.payload, request);
+  recordOmitted(request.payload, fields, request);
+  await populate(scope, controls, fields);
   await submit(button(scope, "Wyślij kolejkę"));
 }
 
@@ -407,7 +497,7 @@ export async function writeDetail(page, request, origin, submit) {
       throw new MigrationError("DOCUMENT_SCOPE_UNSUPPORTED", "Use a draft owned by this migration for document writes.");
     }
     if (operation.entityType === "PHYSICAL_FILE") return upload(page, scope, request, submit);
-    await addDocument(page, scope, context.round.id, payload);
+    await addDocument(page, scope, context.round.id, request);
   } else {
     await conditions(page, request, origin);
     await checkDraft(page, request);
@@ -417,8 +507,11 @@ export async function writeDetail(page, request, origin, submit) {
         throw new MigrationError("RECRUITMENT_PROJECT_MISMATCH", "The saved draft has a different project.");
       }
       // The form shows the end date only for the dated closing method.
-      await populate(page, conditionsControls, { closing: fields.closing, officialState: fields.officialState, ...fields });
-    } else if (operation.entityType === "FUNDING_VARIANT") await configureVariant(page, payload);
+      await populate(page, conditionsControls, { closing: fields.closing, officialState: fields.officialState });
+      const selected = await availableFields(page, conditionsControls, fields, request);
+      recordOmitted(payload, selected, request);
+      await populate(page, conditionsControls, selected);
+    } else if (operation.entityType === "FUNDING_VARIANT") await configureVariant(page, request);
     else if (operation.entityType === "GEOGRAPHY") await addGeography(page, payload);
     else throw new MigrationError("UNSUPPORTED_TARGET", "No recorded FundPilot write exists for this operation.");
   }

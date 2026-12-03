@@ -100,7 +100,9 @@ function missingParents(objects, known, attempted) {
     if (object.type === "recruitment") consider(object.data.project_id, "project");
     if (["recruitment", "project"].includes(object.type)) {
       consider(object.data.operator_id, "operator");
-      for (const row of Array.isArray(object.operators) ? object.operators : []) consider(row?.operator, "operator");
+      for (const row of Array.isArray(object.operators) ? object.operators : []) {
+        if (row?.operator_type !== "DODATKOWY") consider(row?.operator, "operator");
+      }
       for (const row of Array.isArray(object.geography) ? object.geography : []) consider(row?.operator, "operator");
     }
   }
@@ -165,10 +167,11 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
     [collection, []])) };
   const issues = [...dependencyIssues];
   const retainedFields = [];
+  const rawRows = new Map();
 
   function retained(record, fields, ctx) {
     for (const field of Object.keys(record ?? {})) {
-      if (!fields.includes(field)) retainedFields.push({ ...ctx, field, code: "UNSUPPORTED_SOURCE_FIELD" });
+      if (!fields.includes(field)) retainedFields.push({ ...ctx, field, originalValue: record[field], code: "UNSUPPORTED_SOURCE_FIELD" });
     }
   }
 
@@ -176,22 +179,22 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
     issues.push({ ...ctx, code, ...details, message });
   }
 
-  function objectRef(ref, type, ctx, field) {
+  function objectRef(ref, type, ctx, field, optional = false) {
     const key = isRecord(ref) && Object.keys(ref).length === 1 ? keyOf(ref.$ref) : null;
     const target = objects.get(key);
     if (!target || target.type !== type) {
       block(ctx, "MISSING_REFERENCE", "Include the uniquely referenced object of the expected type.", {
-        field, targetId: key, targetType: type,
+        field, targetId: key, targetType: type, ...(optional && { optional }),
       });
     }
     return key;
   }
 
-  function sourceRef(value, ctx, field) {
+  function sourceRef(value, ctx, field, optional = false) {
     const key = keyOf(value);
     const source = sources.get(key);
     if (!source) block(ctx, "MISSING_REFERENCE", "Include the uniquely referenced source.", {
-      field, targetId: key, targetType: "SOURCE",
+      field, targetId: key, targetType: "SOURCE", ...(optional && { optional }),
     });
     return source;
   }
@@ -217,9 +220,10 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
 
   function rows(object, property, cb) {
     if (object[property] == null) return;
+    const optional = property !== "operators";
     if (!Array.isArray(object[property])) {
       block({ collection: "objects", sourceObjectId: object.key, field: property },
-        "INVALID_SOURCE_ROW", "Expected a list in the Portable export.");
+        "INVALID_SOURCE_ROW", "Expected a list in the Portable export.", { optional, originalValue: object[property] });
       return;
     }
     const collection = lists[property];
@@ -235,12 +239,13 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
     for (const row of object[property]) {
       const key = rowKey(row);
       if (!isRecord(row) || !key) {
-        block({ collection: "objects", sourceObjectId: object.key, field: property },
-          "INVALID_SOURCE_ROW", "A row needs a stable Portable key.");
+        block({ collection: optional ? collection : "objects", sourceObjectId: object.key, field: property },
+          "INVALID_SOURCE_ROW", "A row needs a stable Portable key.", { optional, originalValue: row });
         continue;
       }
       const id = scoped(object.key, key);
       const ctx = { collection, sourceObjectId: object.key, sourceRowKey: id };
+      rawRows.set(scoped(collection, id), row);
       if (counts.get(key) > 1) {
         block(ctx, "DUPLICATE_SOURCE_ID", "Several rows in this collection use the same Portable key.");
         // The normalizer retains a representative, which remains blocked.
@@ -271,7 +276,8 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
       values.project_id = objectRef(values.project_id, "project", ctx, "project_id");
     }
     if (values.operator_id != null) {
-      values.operator_id = objectRef(values.operator_id, "operator", ctx, "operator_id");
+      values.operator_id = objectRef(values.operator_id, "operator", ctx, "operator_id",
+        Array.isArray(object.operators) && object.operators.some((row) => row?.operator_type === "GLOWNY"));
     }
     state.objects.push({
       id: owner, importKey: owner, type: object.type, values, sourceUrl: object.source_url,
@@ -280,7 +286,7 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
     rows(object, "operators", (row, ctx, identity) => {
       retained(row, [...nested, "operator", "operator_type"], ctx);
       evidence(row, ctx);
-      return { ...identity, operatorId: objectRef(row.operator, "operator", ctx, "operator"),
+      return { ...identity, operatorId: objectRef(row.operator, "operator", ctx, "operator", row.operator_type === "DODATKOWY"),
         operatorType: row.operator_type };
     });
     const contactOrder = new Map();
@@ -300,7 +306,7 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
       retained(row, [...nested, "type", "role", "name", "value", "terytCode", "nutsCode", "operator"], ctx);
       evidence(row, ctx);
       return { ...row, ...identity, operatorId: row.operator == null ? null :
-        objectRef(row.operator, "operator", ctx, "operator") };
+        objectRef(row.operator, "operator", ctx, "operator", true) };
     });
     rows(object, "financing", (row, ctx, identity) => {
       retained(row, [...nested, "service", "company_size", "data"], ctx);
@@ -340,11 +346,12 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
         block(ctx, "DOCUMENT_TEMPLATE_CONTRADICTION", "A no-template requirement must omit the physical source.");
       }
       const source = logicalOnly ? undefined : sourceRef(row.source, ctx, "source");
-      const sourcePage = row.source_page == null ? undefined : sourceRef(row.source_page, ctx, "source_page");
+      const sourcePage = row.source_page == null ? undefined : sourceRef(row.source_page, ctx, "source_page", true);
       const describesRequirement = logicalOnly || row.attachment_only !== true && !legacyOriginals.has(identity.importKey) &&
         (row.source_files != null || documentFields.some((field) => metadata[field] != null));
       if (describesRequirement) {
         const documentCtx = { ...ctx, collection: "documentRequirements" };
+        rawRows.set(scoped(documentCtx.collection, identity.id), row);
         if (logicalOnly) {
           issues.push(...issues.filter((issue) =>
             issue.collection === ctx.collection && issue.sourceRowKey === ctx.sourceRowKey)
@@ -374,7 +381,8 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
     function fileRefs(refs, objectId, ctx) {
       if (refs == null) return [];
       if (Array.isArray(refs) && refs.every(keyOf)) return refs.map((key) => scoped(objectId, key));
-      block(ctx, "INVALID_DOCUMENT_FILE_REFERENCES", "File references must be Portable row keys.");
+      block(ctx, "INVALID_DOCUMENT_FILE_REFERENCES", "File references must be Portable row keys.",
+        { field: "source_files", optional: true });
       return [];
     }
 
@@ -393,5 +401,6 @@ export function normalizePortable(document, { fingerprint = null, file = null, r
     format: "portable", version: 1, file: file ? basename(file) : null, fingerprint,
     ...(recovered.length && { recoveredDependencies: recovered.map(({ key, type }) => ({ key, type })) }),
   }, issues);
-  return { ...model, provenance: document, recoveredDependencies: recovered, retainedFields };
+  return { ...model, provenance: document, recoveredDependencies: recovered, retainedFields,
+    rawRow: (collection, key) => rawRows.get(scoped(collection, key)) };
 }

@@ -20,7 +20,7 @@ for (const [network, length] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 
   denied.addSubnet(network, length, "ipv6");
 }
 
-async function publicAddresses(url, resolveHost, signal) {
+export async function publicAddresses(url, resolveHost = lookup, signal = AbortSignal.timeout(30_000)) {
   const host = url.hostname.replace(/^\[|\]$/gu, "");
   const family = isIP(host);
   let entries;

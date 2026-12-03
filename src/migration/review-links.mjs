@@ -27,6 +27,8 @@ function reviewLinks(row, baseUrl) {
   for (const candidate of row.lookup?.candidates ?? []) if (candidate.url) links.push(candidate.url);
   const unique = [...new Set(links.map((url) => trustedTarget(url, baseUrl)).filter(Boolean))];
   if (unique.length) return unique.map((url) => ({ label: "FundPilot record/candidate", url }));
+  const parent = trustedTarget(row.parentUrl, baseUrl);
+  if (parent) return [{ label: "FundPilot parent record", url: parent }];
   const path = genericPaths[row.entityType];
   if (!path) return [];
   try {
@@ -81,7 +83,7 @@ export function formatMigrationReview(reports, { baseUrl, limit = 30 } = {}) {
       parts.push("- " + row.status + " " + row.entityType + " " + safe(sourceIssue(row)));
       if (row.file?.name) parts.push("  File  " + safe(row.file.name));
       parts.push("  " + safe(problemText(row)));
-      const source = webUrl(row.file?.originalUrl);
+      const source = webUrl(row.file?.originalUrl ?? row.sourceUrl);
       if (source) parts.push("  Original URL  " + source.href);
       for (const link of linksFor(row)) parts.push("  " + link.label + "  " + link.url);
     }
@@ -104,6 +106,11 @@ export function formatMigrationReview(reports, { baseUrl, limit = 30 } = {}) {
   const withUnsupported = rows.filter((row) => row.unsupported?.length);
   const summary = reports["summary.json"];
   if (summary?.unsupportedFields || withUnsupported.length) {
+    if (reports["mapping-losses.json"]) {
+      parts.push("\nZachowane wartości źródłowe  " + summary.unsupportedFields +
+        " pól · szczegóły w mapping-losses.json");
+      return parts.join("\n");
+    }
     parts.push("\nUnmapped/unsupported values (" + (summary?.unsupportedFields ?? "unknown") +
       " total; inspect conflicts.json before applying):");
     for (const row of withUnsupported.slice(0, limit)) {

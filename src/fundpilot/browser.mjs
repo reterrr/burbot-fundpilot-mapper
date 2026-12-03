@@ -128,13 +128,12 @@ export class FundPilot {
     const mapped = entry?.target;
     try {
       if (operation.entityType === "OPERATOR") {
-        const { nip } = operation.payload;
-        return findExistingOperator(page, { ...payload, ...(nip && { nip }) }, { origin, mapped,
+        return findExistingOperator(page, payload, { origin, mapped, manualId: request.operatorOverride,
           ...this.identityOptions("listOperators", "readOperator") });
       }
       if (operation.entityType === "OPERATOR_PROJECT") {
         return findExistingOperatorProject(page, { ...payload, code: operation.payload.code },
-          context.operator?.id, { origin, mapped, operator: context.operator,
+          context.operator?.id, { origin, mapped, operator: context.operator, otherMapped: request.otherProjectMapped,
             ...this.identityOptions("libraryEntries", "readProjectOwnership") });
       }
       if (operation.entityType === "SHARED_PROJECT_RELATIONSHIP") {

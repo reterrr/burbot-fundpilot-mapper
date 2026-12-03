@@ -66,17 +66,20 @@ async function fixture(t) {
   };
   await writeFile(join(directory, ".auth/fundpilot.json"), JSON.stringify(auth));
 
-  async function run(mode, expectedExit = 0, explicit = true) {
+  async function run(mode, expectedExit = 0, explicit = true, operatorMap) {
     let code = 0;
     let stderr;
     let stdout;
     const env = { ...process.env, FUNDPILOT_URL: baseUrl, MAPPER_BUILD_CONTEXT: cwd,
       BURBOT_MAPPER_URL: burbot.origin, BURBOT_MAPPER_TOKEN: token };
+    const overridePath = join(directory, "imports/operator-map.json");
+    if (operatorMap) await writeFile(overridePath, JSON.stringify(operatorMap));
     try {
       if (compose) {
         ({ stdout } = await exec("docker", ["compose", "--project-directory", directory, "-f", join(cwd, "compose.yaml"),
           "-p", "fundpilot-mapper-ci", "run", "--rm", "mapper",
           "--mode", mode,
+          ...(operatorMap ? ["--operator-map", "/input/operator-map.json"] : []),
           ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])],
         { cwd, signal: t.signal, timeout: 85_000, env }));
       } else {
@@ -84,6 +87,7 @@ async function fixture(t) {
           "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
           "--data", join(directory, "migration-data"), "--out", join(directory, "migration-output"),
           "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
+          ...(operatorMap ? ["--operator-map", overridePath] : []),
           ...(explicit ? ["--input", file] : [])], { cwd, signal: t.signal, timeout: 85_000, env }));
       }
     } catch (error) {
@@ -100,7 +104,8 @@ async function fixture(t) {
       assert.equal(code, expectedExit, [stderr, JSON.stringify(details)].filter(Boolean).join("\n"));
     }
     return { stdout, summary: await report("summary"), execution: await report("execution"),
-      verification: await report("verification"), reconciliation: await report("reconciliation"), issues: await report("issues") };
+      verification: await report("verification"), reconciliation: await report("reconciliation"), issues: await report("issues"),
+      losses: await report("mapping-losses"), effective: await report("effective-recruitments") };
   }
   return { ...remote, run, burbot, put: (data) => {
     const attachment = data.sources.find(({ key }) => key === "attachment");
@@ -286,18 +291,29 @@ test("project 27 stays ambiguous until its selected record corroborates operator
   assert.match(guarded.stdout, /BLOCKED dependent operation/u);
   assert.equal(app.state.writes.length, 0);
   candidate.verifiedOperatorId = "140";
+  candidate.name = "Poprzednia nazwa projektu";
+  const possibleRename = await app.run("plan");
+  assert.equal(possibleRename.reconciliation.find(({ entityType }) => entityType === "OPERATOR_PROJECT").status, "AMBIGUOUS");
+  candidate.name = project.data.name;
   const confirmed = await app.run("plan");
   assert.equal(confirmed.reconciliation.find(({ entityType }) => entityType === "OPERATOR_PROJECT").target.id, "27");
   assert.equal(app.state.writes.length, 0);
 });
 
-test("a missing required template blocks the recruitment before any draft write in that scope", { timeout: 100_000 }, async (t) => {
+test("a missing required template blocks only its upload and template document", { timeout: 100_000 }, async (t) => {
   const app = await fixture(t);
   const batch = await input();
   await app.put(batch);
   app.burbot.remove();
   const result = await app.run("apply");
-  assert.deepEqual(app.state.writes.map(({ action }) => action), ["operator", "project"]);
+  const [round] = app.state.rounds;
+  assert.equal(round.values.eligible, "Mikroprzedsiębiorstwa");
+  assert.equal(round.variants.length, 2);
+  assert.equal(round.files.length, 0);
+  assert.deepEqual(round.docs.map(({ label, sourceFile }) => [label, sourceFile]), [["Karta usługi", ""]]);
+  const documents = result.execution.filter(({ entityType }) => entityType === "DOCUMENT_REQUIREMENT");
+  assert.deepEqual(documents.map(({ status, mappingCompleteness }) => [status, mappingCompleteness]).sort(),
+    [["BLOCKED", "BLOCKED"], ["CREATED", "PARTIAL"]]);
   assert.equal(result.issues.unavailableFiles.length, 1);
   assert.equal(result.issues.unavailableFiles[0].file.originalUrl, batch.sources[1].url);
   assert.match(result.stdout, /BURBOT_FILE_NOT_FOUND/u);
@@ -320,4 +336,96 @@ test("a requirement without a template or file references creates only a logical
   assert.equal(app.state.rounds[0].docs.length, 1);
   assert.equal(app.state.rounds[0].docs[0].condition, "Gdy wybór nastąpił w BUR.");
   assert.equal(app.state.rounds[0].docs[0].description, "Regulamin naboru");
+});
+
+test("persists an explicit operator mapping using a confirmed matching-name candidate", { timeout: 100_000 }, async (t) => {
+  const app = await fixture(t);
+  const batch = await input();
+  const [, operator] = batch.objects;
+  batch.objects = [operator];
+  delete operator.data.nip;
+  const target = { name: operator.data.name, website: operator.data.website, email: operator.contacts[0].value,
+    phone: operator.contacts[1].value };
+  app.state.operators.push({ ...target, id: "140" }, { ...target, id: "141" });
+  await app.put(batch);
+  const initial = await app.run("plan");
+  assert.equal(initial.reconciliation[0].status, "AMBIGUOUS");
+  assert.deepEqual(initial.losses.operations[0].targetLinks, [140, 141].map((id) =>
+    app.origin + "/dashboard/admin/funding/operators/" + id + "/edit"));
+  const chosen = await app.run("plan", 0, true, { [operator.key]: "141" });
+  assert.equal(chosen.reconciliation[0].status, "EXISTS");
+  assert.equal(chosen.reconciliation[0].target.id, "141");
+  const conflict = await app.run("plan", 0, true, { [operator.key]: "140" });
+  assert.equal(conflict.reconciliation[0].problems[0].code, "OPERATOR_OVERRIDE_CONFLICT");
+  const resumed = await app.run("verify");
+  assert.equal(resumed.verification[0].target.id, "141");
+  assert.equal(resumed.verification[0].status, "VERIFIED");
+  assert.deepEqual(app.state.writes, []);
+});
+
+test("inherits documents into two rounds with one verified upload and keeps their dates and conditions separate", {
+  timeout: 150_000,
+}, async (t) => {
+  const app = await fixture(t);
+  app.state.shareProjectFiles = true;
+  const batch = await input();
+  const [first, , project] = batch.objects;
+  const second = structuredClone(first);
+  second.key = "inheritance-second-round";
+  second.data.external_number = "Nabór z warunkami projektu";
+  second.data.source_number = "R17/2026";
+  project.files = structuredClone(first.files);
+  project.data.eligible_entities = "Domyślna grupa projektu";
+  project.data.application_instructions = "Wyślij przez system projektu.";
+  project.financing = [first.financing[0],
+    { key: "project-max-rate", company_size: "LARGE", data: { refund_percent_max: 85 } }];
+  project.geography = [{ key: "region", name: "podkarpackie", role: "OBEJMUJE", nutsCode: "PL82",
+    operator: { $ref: "arleg-fixture" } }];
+  first.financing = [];
+  delete first.data.application_instructions;
+  first.data.godzinaRozpoczecia = "09:15:00";
+  first.data.planned_end_ceil_date = "2030-07-01";
+  second.geography = [];
+  second.financing = [];
+  second.files = [];
+  delete second.data.eligible_entities;
+  delete second.data.application_instructions;
+  delete second.data.dataZakonczeniaDo;
+  second.data.planned_end_ceil_date = "2030-07-01";
+  batch.objects.push(second);
+  await app.put(batch);
+
+  const plan = await app.run("plan");
+  assert.deepEqual(app.state.writes, []);
+  assert.equal(plan.effective.recruitments[0].documentRequirements.length, 2);
+  assert.equal(plan.effective.recruitments[1].documentRequirements.length, 2);
+  const applied = await app.run("apply");
+  const a = app.state.rounds.find(({ official }) => official === "R16/2026");
+  const b = app.state.rounds.find(({ official }) => official === "R17/2026");
+  assert.ok(a && b);
+  assert.equal(a.values.eligible, "Mikroprzedsiębiorstwa");
+  assert.equal(b.values.eligible, "Domyślna grupa projektu");
+  assert.equal(b.values.application, project.data.application_instructions);
+  assert.equal(a.values.startAt, "2026-12-01T09:15");
+  assert.equal(a.values.endAt, "");
+  assert.equal(b.values.endDate, "");
+  assert.equal(b.values.endAt, "");
+  assert.ok(a.geo.OBEJMUJE.some(({ code, name }) => code === "18" && name === "Podkarpackie"));
+  assert.deepEqual(a.variants.map(({ rate }) => rate), ["75"]);
+  assert.deepEqual(b.variants.map(({ rate }) => rate), ["75"]);
+  const proposals = applied.losses.operations.filter(({ conversion }) => conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL");
+  assert.equal(proposals.length, 2);
+  assert.ok(proposals.every(({ mappingCompleteness, status }) => mappingCompleteness === "PARTIAL" && status === "BLOCKED"));
+  const attachment = app.state.rounds.flatMap(({ files }) => files);
+  assert.equal(attachment.length, 1);
+  assert.equal(app.burbot.downloads(), 1);
+  for (const round of [a, b]) {
+    assert.equal(round.docs.length, 2);
+    assert.equal(round.docs.find(({ mode }) => mode === "operator_template").originalFile, attachment[0].id);
+    assert.equal(round.docs.find(({ mode }) => mode === "without_operator_template").sourceFile, attachment[0].id);
+  }
+  const writes = app.state.writes.length;
+  await app.run("resume");
+  assert.equal(app.state.writes.length, writes);
+  assert.equal(app.burbot.downloads(), 1);
 });

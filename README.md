@@ -68,6 +68,7 @@ running the mapper.
 | `FUNDPILOT_UID`, `FUNDPILOT_GID` | `1000`, `1000` | Host user and group that own the input, session and output mounts. |
 | `MAPPER_DOWNLOAD_MAX_MIB` | `100` | Verified source download and cache limit, from 1 to 100 MiB. |
 | `MAPPER_FILE_TIMEOUT_MS` | `30000` | Timeout per transfer attempt, from 250 to 300000 ms. |
+| `MAPPER_FIREFOX_ORIGINS` | Unset | Comma-separated HTTPS origins you authorize for public Firefox retries after HTTP 401 or 403. |
 | `FUNDPILOT_UPLOAD_MAX_MIB` | `25` | Conservative upload ceiling because the recorded UI does not disclose an authoritative maximum. Use 1–25 MiB on `fundpilot.pl`. An isolated instance can use up to 100 MiB if its limit has been verified. The mapper also checks the upload control's accepted file types. |
 
 Burbot serves `GET /api/mapper/health`, `GET` and `HEAD /api/mapper/files/{fileId}`,
@@ -90,6 +91,21 @@ The terminal shows a bounded list of review links and original URLs of
 unavailable files. `migration-output/issues.json` contains the complete list,
 including an `unavailableFiles` array for automated review. The other reports
 retain the original values and the detailed reconciliation.
+
+For an ambiguous operator, inspect the candidate URLs in `issues.json`. To
+confirm a candidate, put the original Portable operator key and the verified
+FundPilot ID string in `imports/operator-map.json`, for example
+`{"burbot-operator-key":"140"}`, and run a read-only plan.
+
+```sh
+docker compose run --rm mapper --mode plan --input /input/my-import.json \
+  --operator-map /input/operator-map.json
+```
+
+The mapper checks that the selected operator is still discoverable with the
+same normalized name. It stores the choice in the workspace registry for
+future runs. An override that conflicts with a saved target is reported for
+review and the saved mapping takes precedence.
 
 ### Save or renew a session
 
@@ -142,8 +158,21 @@ as `UPDATE_AVAILABLE`. The current workflow stops at saved drafts.
 
 On completion, the mapper prints counts and writes `summary.json`, `plan.json`,
 `conflicts.json`, `reconciliation.json`, `execution.json`,
-`verification.json` and `issues.json` under `migration-output/`. Review `issues.json` for
-missing dependencies and source fields retained without a target equivalent.
+`verification.json`, `issues.json`, `mapping-losses.json` and
+`effective-recruitments.json` under `migration-output/`.
+`summary.json` counts mapping completeness independently of operation status.
+`FULL` means the mapper has a complete representation. `PARTIAL` covers
+retained fields, skipped distinctions and a financing proposal kept for review.
+`BLOCKED` means a required source or target value, relationship or identity
+could not be confirmed. A representative rate can have completeness `PARTIAL`
+and operation status `BLOCKED`. A representable operation can be `WAITING` on
+an entity scheduled for creation.
+
+`effective-recruitments.json` shows the exact source rows and scalar origins
+used to build each recruitment. `mapping-losses.json` records original values,
+selected target fields or proposed values, conversion rules, source and target
+links when available, and standalone data without a verified recruitment.
+Use `issues.json` to investigate unresolved operations and dependencies.
 The Portable source records and citation snapshots are in the local plan for
 audit. Keep the report directory private. An exit code of 1 means the run
 could not start or complete. Code 2 means at least one operation failed, or
@@ -161,10 +190,23 @@ completed downloads into `downloads/`.
 
 An optional `--local-files /input/files` recovery directory accepts an exact
 original filename only when its bytes match a declared or previously verified
-SHA-256 for that source. Authenticated external URLs appear in the report for
-review in the authorized browser. The mapper has no Firefox session bridge. A
-`WITHOUT_OPERATOR_TEMPLATE` requirement stays logical and only uses files that
-the source explicitly links as evidence.
+SHA-256 for that source. When both ordinary HTTP and local recovery fail and
+HTTP returned 401 or 403, the mapper can retry the original URL using a fresh
+Playwright Firefox context for an explicitly authorized HTTPS origin.
+Firefox performs the GET without credentials or redirects. The mapper checks
+the public DNS addresses, media type, format, size and digest through the
+same file pipeline used for ordinary downloads. Documents that require a
+signed-in browser remain for review with their original URLs.
+
+```sh
+MAPPER_FIREFOX_ORIGINS=https://rarr.rzeszow.pl docker compose run --rm mapper \
+  --input /input/my-import.json --mode plan
+```
+
+A `WITHOUT_OPERATOR_TEMPLATE` requirement stays logical. It links an
+available file only when the source explicitly links it as evidence. A
+missing original prevents writing its template requirement and the failed
+upload. Other requirements and recruitment details can continue.
 
 Example from a read-only review of the ownership case represented in the fixture
 
@@ -172,7 +214,7 @@ Example from a read-only review of the ownership case represented in the fixture
 BURBOT → FUNDPILOT MIGRATION
 
 Input my-import.json | plan | 3 objects | 11 operations
-Files  Burbot SQLite 1 | Remote URLs 0 | Cache 0 | Local recovery 0 | Requiring review 0
+Files  Burbot SQLite 1 | Remote URLs 0 | Cache 0 | Firefox 0 | Local recovery 0 | Requiring review 0
 
 - AMBIGUOUS OPERATOR_PROJECT grant-r16
   AMBIGUOUS: Could not uniquely confirm the operator-specific project and its owning operator.
@@ -183,11 +225,25 @@ Files  Burbot SQLite 1 | Remote URLs 0 | Cache 0 | Local recovery 0 | Requiring 
 
 | Area | What the mapper can verify |
 | --- | --- |
-| Operators, projects and recruitments | Operator names with recorded corroborating identifiers, projects owned by the selected operator, and recruitment identities with operator, project and official number or dated announcement. Lookup reports ambiguous results and incomplete UI lists per entity. |
-| Recruitment conditions | The linked operator project, confirmed dates and times, official identifier, announcement link, recorded status options, eligibility and application text. Planned intervals and unsupported statuses are retained in the report. |
-| Financing and geography | Existing service options, mapped applicant and size options, fixed rates, contributions and company or person caps. The mapper selects matching geography suggestions by name and code and verifies inclusion or exclusion chips. Ranges, unrecognized categories, unavailable service options and separate partner geographies go to review. |
-| Files and requirements | Physical uploads, shown file metadata, linked original/source files, and no-template requirements with classification, condition, delivery stage, responsibility, signatures, evidence and source details. Controls that do not expose saved upload classification are flagged for verification. |
-| Shared projects and project-wide terms | A shared identity requires explicit membership evidence in the UI. The recordings provide no safe shared-project creation action or project-wide conditions form. These values and relationships remain in the reports. |
+| Operators, projects and recruitments | Name, organizational website, primary email and phone. Existing operators require a corroborating website or contact, an already verified mapping, or an explicit candidate confirmation. NIP and extra contacts stay in provenance. The main `GLOWNY` operator owns the project. Additional operators stay in the source relationships. |
+| Recruitment conditions | The verified operator project, exact dates, optional exact times and official identifier, announcement link, recorded status options, closing rules, eligibility and application text. Planned date windows are retained as source values. |
+| Financing | Existing service options, supported applicants and company sizes, a verified fixed rate, supported contribution forms and original company/person caps. A proposed rate follows explicit exact, base, standard, minimum, average and maximum values in that order. The report preserves other percentages, conditions and limits with a Polish note. A non-universal rate stays a proposal because the target number can affect grant calculations. |
+| Geography | Exact FundPilot autocomplete name and TERYT identities, with inclusion and exclusion kept distinct. A small GUS-derived crosswalk covers whole-voivodeship NUTS 2 records. Split NUTS regions and unrepresentable partner scopes stay available for review. [GUS reference](https://stat.gov.pl/statystyka-regionalna/jednostki-terytorialne/system-kts/jednostki-kts-i-ich-symbole/) |
+| Files and requirements | Physical uploads, available classification, original and evidence links, and logical requirements with the source classification, conditions, stages, responsibility, signatures and source details. Shared bytes are reused when the target scope exposes the verified file ID. |
+
+### Project inheritance
+
+The explicit project reference supplies defaults for eligibility, application
+instructions, financing and other shared conditions. An explicit recruitment
+value wins over the corresponding default. For financing and logical
+documents, a row with the same stable key overrides its project counterpart.
+Other rows merge by their business terms, geographic scope, or file identity.
+The effective report records each selected, equivalent and overridden source.
+Project documents are inherited by linked recruitments. An operator template
+is eligible only when its original file is independently present in the
+same main operator's linked project or recruitment. A project without
+recruitments and an operator document without verified placement keep their
+details in the reports.
 
 An omitted parent can be recovered when the input still explicitly references it
 and includes a workspace revision and fingerprint that match the running DB
@@ -198,6 +254,27 @@ If an older or exact-selection export lacks a verifiable relationship, re-export
 the selection with its dependencies. The mapper never enumerates the workspace
 to infer a migration scope.
 
+### Read-only comparison
+
+The same three-object fixture was planned against a disposable FundPilot
+instance with an existing operator and project, a missing SQLite template,
+and two project financing variants.
+
+| Operation status | Before | With inheritance and best-effort mapping |
+| --- | ---: | ---: |
+| Existing | 2 | 2 |
+| New | 0 | 1 |
+| Waiting for parent | 0 | 8 |
+| Blocked | 11 | 3 |
+| Failed | 1 | 0 |
+
+Both plans had 14 operations and made zero FundPilot writes. The updated plan
+classifies 8 operations as fully representable, 4 as partial and 2 as
+blocked. The recruitment is new and its inherited instructions, fixed-rate
+variant and two logical documents wait for it. The missing file and its
+template stay blocked. The source's maximum of 80% remains a partial
+financing proposal and its write is blocked.
+
 ## Tests
 
 ```sh
@@ -205,12 +282,16 @@ npm ci
 npm test
 npm run browser:install
 npm run test:browser
+npm run test:firefox
 ```
 
 The browser suite uses synthetic data and a disposable UI fixture. It checks
 the actual CLI and Playwright interactions for discovery, duplicate prevention,
-draft saves, downloads, uploads, restarts and verification. GitHub Actions
-runs that suite with the same Docker Compose image used for migrations.
+draft saves, downloads, uploads, restarts and verification. The Firefox
+test uses a disposable HTTPS fixture and verifies that a 403 can be recovered
+without transferring cookies. It also checks media type, file bytes, length
+and digest. Run it locally with OpenSSL installed. GitHub Actions runs the
+browser suites with the same Docker image used for migrations.
 
 An optional live smoke test performs read-only lookups against an explicitly
 configured, authenticated FundPilot test account. Set `FUNDPILOT_LIVE_TEST=1`,

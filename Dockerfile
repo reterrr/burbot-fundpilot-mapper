@@ -13,7 +13,7 @@ RUN if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then \
     fi \
     && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && npm ci --omit=dev --no-audit --no-fund \
-    && npx --no-install playwright install --with-deps --only-shell chromium \
+    && npx --no-install playwright install --with-deps --only-shell chromium firefox \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
     && chmod -R a+rX /ms-playwright
 
