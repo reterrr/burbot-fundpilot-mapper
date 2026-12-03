@@ -32,6 +32,19 @@ exports. Use `FUNDPILOT_URL` to select an alternate FundPilot origin and
 `--namespace NAME` to keep different Burbot workspaces distinct. Use the same
 namespace for subsequent exports of a workspace.
 
+### Review links in terminal output
+
+After `plan`, `apply`, `verify` or `resume`, the CLI prints actionable
+`AMBIGUOUS`, `FAILED`, `BLOCKED`, and `UPDATE_AVAILABLE` issues and
+links to the relevant FundPilot record or candidate. If no exact record URL is
+confirmed, the CLI labels the link as a **section** instead of pretending it
+is a record. Dependency-only failures are grouped by their root issue;
+normal `WAITING_FOR_PARENT` during `plan` is not treated as an error.
+
+Unsupported fields are listed with review links, and the complete details
+remain in `migration-output/conflicts.json`. This feature is read-only
+reporting: generating review links never changes FundPilot records.
+
 ### Save or renew a session
 
 On a machine with a graphical session, install Node.js 22.16 or newer and run the following commands.
