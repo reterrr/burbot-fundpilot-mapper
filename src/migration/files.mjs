@@ -78,14 +78,16 @@ async function regularFile(path, limit) {
 
 export class Files {
   constructor({ directory, localDirectory, burbot = new BurbotApi(), maxBytes = 100 * MiB,
-    timeoutMs = 30_000, openRemote = downloadHttp }) {
+    timeoutMs = 30_000, openRemote = downloadHttp, firefox }) {
     this.directory = directory;
     this.localDirectory = localDirectory;
     this.burbot = burbot;
     this.maxBytes = maxBytes;
     this.timeoutMs = timeoutMs;
     this.openRemote = openRemote;
+    this.firefox = firefox;
     this.downloads = new Map();
+    this.browserDownloads = new Map();
     this.cacheChecks = new Map();
   }
 
@@ -133,14 +135,41 @@ export class Files {
     try {
       return await this.downloads.get(key);
     } catch (downloadError) {
+      let localProblem;
       try {
         const fallback = await this.recover(file, format, { ...expected, digest: expected.digest ?? normalizeDigest(cachedDigest) });
         if (fallback) return fallback;
       } catch (localError) {
-        const detail = diagnostic(localError, "The configured local recovery file could not be read.");
-        throw new MigrationError(downloadError.code, downloadError.message + " " + detail.message);
+        localProblem = diagnostic(localError, "The configured local recovery file could not be read.");
       }
+      if (!id && downloadError.code === "FILE_AUTH_REQUIRED" && this.firefox?.allows(file.url)) {
+        if (!this.browserDownloads.has(key)) {
+          this.browserDownloads.set(key, this.retrieveWithFirefox(file.url, format, expected));
+        }
+        try { return await this.browserDownloads.get(key); }
+        catch (error) {
+          const browserProblem = diagnostic(error, "Firefox did not return a verified file.");
+          throw new MigrationError(browserProblem.code, [downloadError.message, browserProblem.message, localProblem?.message]
+            .filter(Boolean).join(" "));
+        }
+      }
+      if (localProblem) throw new MigrationError(downloadError.code, downloadError.message + " " + localProblem.message);
       throw downloadError;
+    }
+  }
+
+  async retrieveWithFirefox(url, format, expected) {
+    const signal = AbortSignal.timeout(this.timeoutMs);
+    const { headers, body, close } = await this.firefox.open(url, signal);
+    try {
+      checkMediaType(format, headers["content-type"]);
+      // Firefox presents decoded bytes. An encoded Content-Length describes the wire body.
+      const length = !headers["content-encoding"] || headers["content-encoding"] === "identity"
+        ? headers["content-length"] : undefined;
+      return await this.store(body, format, withResponseMetadata(expected, length), "FIREFOX", signal);
+    } finally {
+      body.destroy();
+      await close();
     }
   }
 

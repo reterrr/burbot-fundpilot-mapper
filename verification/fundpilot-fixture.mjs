@@ -47,11 +47,15 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false, showProjectCreateControl: false,
+    shareProjectFiles: false,
   };
   let nextId = 700;
   const newId = () => String(++nextId);
   const operatorOptions = () => [["", "Wybierz"], ...state.operators.map((row) => [row.id, row.name])];
   const projectOptions = () => [["", "Wybierz"], ...state.projects.map((p) => [p.id, p.name, p.operatorId])];
+  const availableFiles = (round) => state.shareProjectFiles && round.values.programId ?
+    state.rounds.filter((other) => other.operatorId === round.operatorId &&
+      other.values.programId === round.values.programId).flatMap(({ files }) => files) : round.files;
   const variant = (row, index) => {
     const fieldset = (name, label, entries) => choice(name, label, row[name], ["", ...entries]);
     return '<fieldset data-variant><legend>Wariant ' + (index + 1) + '</legend>' +
@@ -68,7 +72,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     const id = (name) => "doc-" + name + "-" + round.id + "-" + index;
     const fieldset = (name, label, options, key = name) => choice(name, label, row[name], ["", ...options], id(key));
     const input = (name, label, key = name) => field(name, label, row[name], "text", id(key));
-    const fileOptions = round.files.map((file) => [file.id, file.name]);
+    const fileOptions = availableFiles(round).map((file) => [file.id, file.name]);
     return '<fieldset data-document-row>' + input("label", "Nazwa dokumentu") + input("purpose", "Cel dokumentu") +
       fieldset("requirement", "Wymagalność", ["required", "conditional", "informational"]) +
       fieldset("signature", "Podpis", ["not_required", "required_file", "external_operator"]) +
@@ -96,7 +100,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
         choice("show", "Pokaż", "all", ["all", "original", "prepared", "unfinished"]) +
         '<label>Wybierz pliki operatora<input aria-label="Wybierz pliki operatora" type="file" accept=".pdf,.docx"></label>' +
         '<span id="queue"></span><button id="upload">Wyślij kolejkę</button>' +
-        (round.files.length ? round.files.map((f) =>
+        (availableFiles(round).length ? availableFiles(round).map((f) =>
           '<p data-file-id="' + f.id + '">' + html(f.name) + "</p>").join("") : "<p>Brak plików</p>") +
         '<form data-write="docs/' + round.id + '"><section id="docs">' +
         round.docs.map((row, i) => doc(round, row, i)).join("") +
@@ -153,7 +157,7 @@ document.querySelector('#add-variant').onclick=()=>{
 };
 for(const group of document.querySelectorAll('.geo')){
  group.querySelector('input').oninput=e=>{
-  const choices=[['Zgorzelecki','0225'],['Lubuskie','08']];
+  const choices=[['Zgorzelecki','0225'],['Lubuskie','08'],['Podkarpackie','18'],['Other name','18']];
   group.querySelector('[role=listbox]').replaceChildren(...choices.map(([name,code])=>{
    const b=document.createElement('button');
    b.type='button';

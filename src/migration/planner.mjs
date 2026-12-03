@@ -1,4 +1,6 @@
 import { normalizeBurbotState } from "../burbot/normalizer.mjs";
+import { buildEffectiveModel } from "./effective-recruitments.mjs";
+import { webUrl } from "./support.mjs";
 
 export const operationId = (entityType, ...parts) =>
   [entityType.toLowerCase(), ...parts.map((part) => encodeURIComponent(part))].join(":");
@@ -17,16 +19,6 @@ const recruitmentStatuses = new Set([
 ]);
 const requirements = new Set(["UNKNOWN", "REQUIRED", "CONDITIONAL", "INFORMATIONAL", "OPTIONAL"]);
 const signatures = new Set(["UNKNOWN", "NOT_REQUIRED", "REQUIRED_FILE", "EXTERNAL_OPERATOR"]);
-
-function webUrl(value) {
-  if (!value) return false;
-  try {
-    const url = new URL(value);
-    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
-  } catch {
-    return false;
-  }
-}
 
 function geographyIdentityIsKnown(row) {
   if (!row.name) return false;
@@ -51,6 +43,8 @@ export function buildMigrationPlan(state) {
 }
 
 export function buildPlan(model) {
+  const portable = model.source.format === "portable";
+  if (portable) model = buildEffectiveModel(model);
   const {
     source,
     operators,
@@ -68,7 +62,9 @@ export function buildPlan(model) {
   const operations = [];
   const byOperationId = new Map();
   const blockingIssues = new Map();
+  const sourceWarnings = [];
   const issuesByRow = new Map();
+  const optionalIssuesByRow = new Map();
   const rowKey = (collection, key) => JSON.stringify([collection, key]);
 
   function rememberBlock(issue) {
@@ -76,9 +72,13 @@ export function buildPlan(model) {
   }
 
   for (const issue of model.issues) {
-    rememberBlock(issue);
     const key = rowKey(issue.collection, issue.sourceRowKey ?? issue.sourceObjectId);
-    issuesByRow.set(key, [...(issuesByRow.get(key) ?? []), issue]);
+    const optional = portable && (issue.optional || issue.code === "INVALID_EVIDENCE" ||
+      /^(?:evidence|source_references)\./u.test(issue.field ?? ""));
+    if (optional) sourceWarnings.push(issue);
+    else rememberBlock(issue);
+    const index = optional ? optionalIssuesByRow : issuesByRow;
+    index.set(key, [...(index.get(key) ?? []), issue]);
   }
 
   const sourceIssues = (collection, key) => issuesByRow.get(rowKey(collection, key)) ?? [];
@@ -94,7 +94,7 @@ export function buildPlan(model) {
       sourceObjectId,
       collection,
       sourceRowKey,
-      validationWarnings: [],
+      validationWarnings: [...(optionalIssuesByRow.get(rowKey(collection, sourceRowKey)) ?? [])],
       blockingConflicts: [...sourceIssues(collection, sourceRowKey)],
     };
   }
@@ -167,6 +167,11 @@ export function buildPlan(model) {
   const recruitmentById = index(recruitments, "sourceObjectId");
   const contactSources = new Set(operators.flatMap((operator) => operator.sourceObjectIds));
   const contactProblems = new Map();
+  const programSites = new Set([...projects, ...recruitments].flatMap((record) =>
+    [record.sourceFields.project_url, record.sourceFields.announcements_site_url, record.documentsUrl,
+      record.announcementUrl, record.originalSource.url])
+    .map(webUrl).filter((url) => url && (url.pathname !== "/" || url.search))
+    .map((url) => url.origin + url.pathname.replace(/\/$/u, "") + url.search));
   for (const contact of contacts) {
     const contactCtx = context("OPERATOR", contact.sourceObjectId, "operatorContacts", contact.key);
     if (!contactSources.has(contact.sourceObjectId))
@@ -188,7 +193,7 @@ export function buildPlan(model) {
     }
     if (!operator.name) block(ctx, "OPERATOR_NAME_REQUIRED", "The operator name is missing.");
     if (operator.ambiguousNip)
-      block(
+      (portable ? warn : block)(
         ctx,
         "AMBIGUOUS_OPERATOR_NIP",
         "The same NIP is recorded under different operator names.",
@@ -258,7 +263,10 @@ export function buildPlan(model) {
       type,
       [],
       { name: operator.name },
-      operator,
+      { ...operator, rejectedWebsites: operator.sources.map(({ website }) => website).filter((website) => {
+        const url = webUrl(website);
+        return url && programSites.has(url.origin + url.pathname.replace(/\/$/u, "") + url.search);
+      }) },
     );
     for (const sourceId of operator.sourceObjectIds) {
       operatorBySource.set(sourceId, {
@@ -297,21 +305,27 @@ export function buildPlan(model) {
         "operatorAssignments",
         assignment.key,
       );
-      if (!operator) missing(assignmentCtx, "operatorId", "OPERATOR", assignment.operatorId);
+      if (!operator && !(portable && assignment.assignmentType === "DODATKOWY"))
+        missing(assignmentCtx, "operatorId", "OPERATOR", assignment.operatorId);
       if (!assignmentTypes.has(assignment.assignmentType))
         block(
           assignmentCtx,
           "UNKNOWN_ASSIGNMENT_TYPE",
           "The operator assignment type is missing or unknown.",
         );
-      if (seen.has(assignment.operatorId))
+      if (seen.has(assignment.operatorId) && !(portable && assignment.assignmentType === "DODATKOWY"))
         block(
           assignmentCtx,
           "DUPLICATE_OPERATOR_ASSIGNMENT",
           "The same source operator is assigned more than once to this object.",
         );
       seen.add(assignment.operatorId);
-      ctx.blockingConflicts.push(...assignmentCtx.blockingConflicts);
+      if (portable && assignment.assignmentType === "DODATKOWY") {
+        ctx.validationWarnings.push(...assignmentCtx.blockingConflicts.map((entry) => ({ ...entry, optional: true })));
+      } else {
+        ctx.blockingConflicts.push(...assignmentCtx.blockingConflicts);
+      }
+      ctx.validationWarnings.push(...assignmentCtx.validationWarnings);
       return {
         ...assignment,
         canonicalOperatorId: operator?.sourceObjectId ?? null,
@@ -345,7 +359,11 @@ export function buildPlan(model) {
     }
     const relationships = linkOperators(project, ctx);
     const byOperator = new Map();
-    for (const assignment of relationships) {
+    const main = relationships.filter(({ assignmentType }) => assignmentType === "GLOWNY");
+    if (portable && (main.length !== 1 || !main[0].operatorOperationId)) {
+      block(ctx, "PROJECT_MAIN_OPERATOR_REQUIRED", "Confirm exactly one main operator for the FundPilot project.");
+    }
+    for (const assignment of portable ? main.slice(0, 1) : relationships) {
       const identity = assignment.canonicalOperatorId ?? assignment.operatorId;
       byOperator.set(identity, [...(byOperator.get(identity) ?? []), assignment]);
     }
@@ -372,7 +390,7 @@ export function buildPlan(model) {
     }
     projectScopes.set(project.sourceObjectId, scopes);
     if (
-      unique(relationships.map((assignment) => assignment.canonicalOperatorId).filter(Boolean))
+      !portable && unique(relationships.map((assignment) => assignment.canonicalOperatorId).filter(Boolean))
         .length > 1
     ) {
       sharedProjects.push({ project, scopes });
@@ -413,13 +431,13 @@ export function buildPlan(model) {
       missing(ctx, "operatorAssignments", "OPERATOR", null);
     const relationships = linkOperators(recruitment, ctx);
     recruitmentOperators.set(recruitment.sourceObjectId, relationships);
+    const mainAssignments = relationships.filter((assignment) => assignment.assignmentType === "GLOWNY");
     const mainIds = unique(
-      relationships
-        .filter((assignment) => assignment.assignmentType === "GLOWNY")
+      mainAssignments
         .map((assignment) => assignment.canonicalOperatorId)
         .filter(Boolean),
     );
-    const mainOperatorId = mainIds.length === 1 ? mainIds[0] : null;
+    const mainOperatorId = mainIds.length === 1 && (!portable || mainAssignments.length === 1) ? mainIds[0] : null;
     if (!mainOperatorId)
       block(
         ctx,
@@ -432,7 +450,7 @@ export function buildPlan(model) {
       block(
         ctx,
         "RECRUITMENT_PROJECT_SCOPE_MISMATCH",
-        "The main operator is absent from the source project assignments.",
+        "The recruitment main operator does not own its planned operator project.",
         { targetId: recruitment.projectId },
       );
     }
@@ -461,7 +479,7 @@ export function buildPlan(model) {
         );
       }
     }
-    const dependencies = relationships
+    const dependencies = (portable ? mainAssignments : relationships)
       .map((assignment) => assignment.operatorOperationId)
       .filter(Boolean);
     if (projectOperationId) dependencies.push(projectOperationId);
@@ -507,6 +525,7 @@ export function buildPlan(model) {
         closing: recruitment.closing,
         originalSource: recruitment.originalSource,
         relatedGeographyKeys: recruitment.related.geographies,
+        conditionOrigins: recruitment.conditionOrigins,
       },
     );
     conditionOperations.set(recruitment.sourceObjectId, plannedId);
@@ -531,7 +550,7 @@ export function buildPlan(model) {
       return [...scopes.values()];
     }
     if (recruitmentOperations.has(sourceId)) {
-      return [conditions ? conditionOperations.get(sourceId) : recruitmentOperations.get(sourceId)];
+      return [conditions && !portable ? conditionOperations.get(sourceId) : recruitmentOperations.get(sourceId)];
     }
     if (allowOperator && operatorBySource.has(sourceId)) {
       warn(
@@ -594,12 +613,16 @@ export function buildPlan(model) {
     );
   }
 
-  for (const row of geographies) {
+  const exclusions = new Map();
+  const geographyRows = portable ? [...geographies.filter(({ role }) => role === "WYKLUCZA"),
+    ...geographies.filter(({ role }) => role !== "WYKLUCZA")] : geographies;
+  for (const row of geographyRows) {
     const ctx = context("GEOGRAPHY", row.sourceObjectId, "geographies", row.key);
     const dependencies = ownerDependencies(row, ctx, {
       operatorId: row.operatorId,
       conditions: true,
     });
+    if (portable && row.role === "OBEJMUJE") dependencies.push(...(exclusions.get(row.sourceObjectId) ?? []));
     if (!["OBEJMUJE", "WYKLUCZA"].includes(row.role))
       block(
         ctx,
@@ -608,7 +631,7 @@ export function buildPlan(model) {
       );
     if (!geographyIdentityIsKnown(row))
       warn(ctx, "GEOGRAPHY_IDENTITY_REVIEW", "Review a missing or legacy TERYT or NUTS identity.");
-    if (row.operatorId) {
+    if (row.operatorId && !portable) {
       const operator = operatorBySource.get(row.operatorId);
       if (!operator) missing(ctx, "operatorId", "OPERATOR", row.operatorId);
       else {
@@ -626,7 +649,7 @@ export function buildPlan(model) {
           );
         }
       }
-    } else {
+    } else if (!row.operatorId && !portable) {
       warn(ctx, "UNSCOPED_GEOGRAPHY", "The source geography has no explicit operator scope.");
     }
     warn(
@@ -634,7 +657,12 @@ export function buildPlan(model) {
       "GEOGRAPHY_FORM_MAPPING",
       "Confirm how to represent operator-scoped TERYT or NUTS geography in FundPilot.",
     );
-    add(ctx, [row.key], "REVIEW_REQUIRED", dependencies, { type: row.type, role: row.role }, row);
+    const plannedId = add(ctx, [row.key], "REVIEW_REQUIRED", dependencies, { type: row.type, role: row.role }, row);
+    if (portable && row.role === "WYKLUCZA" && row.mainScope) {
+      const current = exclusions.get(row.sourceObjectId) ?? [];
+      current.push(plannedId);
+      exclusions.set(row.sourceObjectId, current);
+    }
   }
 
   const filesById = index(physicalFiles, "key");
@@ -727,17 +755,18 @@ export function buildPlan(model) {
         "The stored source-file references must be stable Burbot file IDs.",
       );
     }
-    const fileIds = unique(
-      [document.originalFileSourceId, ...document.sourceFileSourceIds].filter(Boolean),
-    );
+    const fileIds = unique([document.originalFileSourceId, ...document.sourceFileSourceIds].filter(Boolean));
     const fileOperationIds = [];
+    const optionalFileOperationIds = [];
     const projectId = recruitmentById.get(document.sourceObjectId)?.projectId;
     for (const fileId of fileIds) {
       const file = filesById.get(fileId);
       const field =
         fileId === document.originalFileSourceId ? "originalFileSourceId" : "sourceFileSourceIds";
       if (!file) {
-        missing(ctx, field, "PHYSICAL_FILE", fileId);
+        if (portable && field === "sourceFileSourceIds") warn(ctx, "DOCUMENT_EVIDENCE_FILE_UNAVAILABLE",
+          "Zachowano odsyłacz do niedostępnego pliku dowodowego.", field);
+        else missing(ctx, field, "PHYSICAL_FILE", fileId);
       } else {
         if (file.sourceObjectId !== document.sourceObjectId && file.sourceObjectId !== projectId) {
           block(
@@ -747,7 +776,8 @@ export function buildPlan(model) {
             { field, targetId: fileId },
           );
         }
-        fileOperationIds.push(fileOperations.get(fileId));
+        (portable && field === "sourceFileSourceIds" ? optionalFileOperationIds : fileOperationIds)
+          .push(fileOperations.get(fileId));
       }
     }
     add(
@@ -756,7 +786,7 @@ export function buildPlan(model) {
       ctx.validationWarnings.length ? "REVIEW_REQUIRED" : "CREATE_CANDIDATE",
       [...dependencies, ...fileOperationIds],
       { label: document.label, fulfillmentMode: document.fulfillmentMode },
-      { ...document, fileOperationIds },
+      { ...document, fileOperationIds, optionalFileOperationIds },
     );
   }
 
@@ -793,6 +823,8 @@ export function buildPlan(model) {
       serviceCategories,
       ...(model.provenance && { provenance: model.provenance, retainedFields: model.retainedFields }),
       ...(model.recoveredDependencies?.length && { recoveredDependencies: model.recoveredDependencies }),
+      ...(portable && { effectiveRecruitments: model.effectiveRecruitments, inheritanceLosses: model.inheritanceLosses,
+        sourceWarnings }),
       duplicateCandidates,
       missingReferences,
       blockingIssues: blocks,

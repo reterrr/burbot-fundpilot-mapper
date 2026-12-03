@@ -23,6 +23,15 @@ jobs:
       - run: npm test
       - name: Build the pinned browser container
         run: docker compose -p fundpilot-mapper-ci build
+      - name: Exercise Firefox document retrieval inside the mapper container
+        run: |
+          export FUNDPILOT_UID="$(id -u)" FUNDPILOT_GID="$(id -g)"
+          firefox_tls="$(mktemp -d)"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=documents.mapper.test' \
+            -addext 'subjectAltName=DNS:documents.mapper.test' -keyout "$firefox_tls/fixture.key" -out "$firefox_tls/fixture.pem"
+          docker compose -p fundpilot-mapper-ci run --rm --entrypoint node \
+            --volume "$firefox_tls:/fixture-tls:ro" --env MAPPER_TEST_TLS_DIR=/fixture-tls \
+            --volume "$PWD/verification:/app/verification:ro" mapper --test /app/verification/firefox.test.mjs
       - name: Exercise all modes with Compose and a disposable FundPilot fixture
         env:
           MAPPER_TEST_COMPOSE: "1"

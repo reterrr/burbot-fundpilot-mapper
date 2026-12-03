@@ -14,7 +14,6 @@ export const operatorControls = {
   website: (s) => textControl(s, "Strona WWW"),
   email: (s) => textControl(s, "Email"),
   phone: (s) => textControl(s, "Telefon"),
-  nip: (s) => textControl(s, "NIP"),
 };
 export const roundControls = {
   operatorId: (s) => labeled(s, "Operator"),
@@ -82,12 +81,11 @@ function operatorSignals(source, target) {
     [comparableUrl(source.website), comparableUrl(target.website)],
     [normalized(source.email), normalized(target.email)],
     [digits(source.phone), digits(target.phone)],
-    [digits(source.nip), digits(target.nip)],
   ].filter(([a, b]) => a && b);
 }
 
 export async function findExistingOperator(page, operator, {
-  origin = originOf(page), mapped, list = () => listOperators(page, origin), read = (pointer) => readOperator(page, pointer, origin),
+  origin = originOf(page), mapped, manualId, list = () => listOperators(page, origin), read = (pointer) => readOperator(page, pointer, origin),
 } = {}) {
   return safeLookup(async () => {
     const pointers = await list();
@@ -105,10 +103,15 @@ export async function findExistingOperator(page, operator, {
       if ((name && matchesIdentifier) ||
           (pointer.id === mapped?.id && (name || matchesIdentifier))) exact.push(target);
     }
+    if (manualId) {
+      const selected = matches.find(({ id }) => id === manualId && named.includes(id));
+      if (!selected) return ambiguous(matches, "The selected operator ID needs a current FundPilot record with the same normalized name.");
+      return found({ ...selected, nameUnique: named.length === 1 }, valuesDiffer(operator, selected.fields), { manualConfirmed: true });
+    }
     if (exact.length === 1 && (matches.length === 1 ||
         matches.every((m) => m.id === exact[0].id || normalized(m.name) !== normalized(operator.name)))) {
       return found({ ...exact[0], nameUnique: named.length === 1 && named[0] === exact[0].id },
-        valuesDiffer(operator, exact[0].fields).filter((field) => field !== "nip"));
+        valuesDiffer(operator, exact[0].fields));
     }
     return matches.length ? ambiguous(matches,
       "Operator identity requires its name and a website or another recorded identifier.") : missing();
@@ -161,6 +164,7 @@ async function readProjectOwnership(page, pointer, origin) {
 export async function findExistingOperatorProject(page, project, operatorId, {
   origin = originOf(page), mapped, operator, list = () => libraryEntries(page, origin),
   read = (pointer) => readProjectOwnership(page, pointer, origin),
+  otherMapped = () => false,
 } = {}) {
   return safeLookup(async () => {
     if (!numericId(operatorId)) return failed("PROJECT_OPERATOR_REQUIRED", "Resolve the FundPilot operator first.");
@@ -171,7 +175,9 @@ export async function findExistingOperatorProject(page, project, operatorId, {
       const id = option.value;
       const sameName = normalized(option.label) === normalized(project.name);
       const sameCode = project.code && option.code && normalized(project.code) === normalized(option.code);
-      if (!sameName && !sameCode && id !== mapped?.id) continue;
+      const sameIdentity = sameName || sameCode || id === mapped?.id;
+      const catalogueOwner = numericId(option.operatorId);
+      if (!sameIdentity && catalogueOwner && catalogueOwner !== operatorId) continue;
       const pointer = projectPointer(origin, id);
       const detail = await read(pointer);
       const scopes = new Set([numericId(option.operatorId), ...detail.ids].filter(Boolean));
@@ -179,11 +185,18 @@ export async function findExistingOperatorProject(page, project, operatorId, {
       const [scope] = detail.confirmed && detail.option.label === option.label && scopes.size === 1 ? scopes : [];
       if (scope && scope !== operatorId && id !== mapped?.id) continue;
       const target = { ...pointer, scope: scope ?? "", operatorId: scope, name: option.label };
+      if (!sameIdentity) {
+        if ((scope === operatorId || !scope && catalogueOwner === operatorId) &&
+            !mapped && !otherMapped(target) && (!project.code || !option.code)) {
+          relevant.push({ ...target, possibleRename: true });
+        }
+        continue;
+      }
       relevant.push(target);
       if (scope === operatorId && (sameName || sameCode || id === mapped?.id)
           && (!project.code || !option.code || sameCode)) exact.push(target);
     }
-    if (exact.length === 1 && relevant.length === 1) {
+    if (exact.length === 1 && relevant.every((candidate) => candidate.id === exact[0].id || candidate.possibleRename)) {
       return found(exact[0], normalized(exact[0].name) === normalized(project.name) ? [] : ["name"]);
     }
     return relevant.length ? ambiguous(relevant,

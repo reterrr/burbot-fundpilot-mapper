@@ -36,6 +36,8 @@ export async function loadRegistry(directory, namespace) {
         mapping_id INTEGER NOT NULL REFERENCES mappings(id),
         PRIMARY KEY(namespace, source_key)
       );
+      CREATE INDEX IF NOT EXISTS mappings_verified_file ON mappings(namespace, json_extract(record,'$.verifiedFileDigest'))
+        WHERE json_extract(record,'$.entityType')='PHYSICAL_FILE';
     `);
   } catch (error) {
     database?.close();
@@ -51,6 +53,10 @@ export async function loadRegistry(directory, namespace) {
     SELECT id, record FROM mappings WHERE namespace=? AND json_extract(record,'$.target.id')=?
         AND json_extract(record,'$.entityType')=? AND json_extract(record,'$.target.scope') IS ?
   `);
+  const fileTargets = database.prepare(`
+    SELECT DISTINCT json_extract(record,'$.verifiedFileTargetId') AS target FROM mappings WHERE namespace=?
+      AND json_extract(record,'$.entityType')='PHYSICAL_FILE' AND json_extract(record,'$.verifiedFileDigest')=?
+  `);
 
   function get(keys) {
     const hits = new Set(keys.map((key) => findAlias.get(namespace, key)?.mapping_id).filter(Boolean));
@@ -61,6 +67,9 @@ export async function loadRegistry(directory, namespace) {
 
   return {
     get,
+    verifiedFileIds(digest) {
+      return fileTargets.all(namespace, digest).map(({ target }) => target).filter(Boolean);
+    },
     targetClaimed(target, type, record) {
       if (!target || type === "PHYSICAL_FILE") return false;
       return otherTargets.all(namespace, target.id, type, target.scope ?? null)

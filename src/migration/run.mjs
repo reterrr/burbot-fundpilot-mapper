@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { aliasesFor, mapOperation, scopedDuplicateKey } from "./mapping.mjs";
-import { diagnostic, fingerprint, MigrationError, writePrivate } from "./support.mjs";
+import { diagnostic, fingerprint, MigrationError, webUrl, writePrivate } from "./support.mjs";
 
 const supported = new Set(["plan", "apply", "resume", "verify"]);
 const topLevel = new Set(["OPERATOR", "OPERATOR_PROJECT", "RECRUITMENT"]);
@@ -23,7 +23,7 @@ function semanticInput(operation, fields, artifact) {
 function parentContext(operation, attempts, operations) {
   const deps = operation.dependencies.map((id) => ({
     ...attempts.get(id), operation: operations.get(id), id,
-    ...(attempts.get(id)?.status === "UPDATE_AVAILABLE" && { target: undefined }),
+    ...(attempts.get(id)?.status === "UPDATE_AVAILABLE" && !attempts.get(id)?.verifiedParent && { target: undefined }),
   }));
   const ofType = (...types) => deps.find(({ operation }) => types.includes(operation.entityType));
   const round = ofType("RECRUITMENT", "RECRUITMENT_CONDITIONS");
@@ -33,7 +33,10 @@ function parentContext(operation, attempts, operations) {
     ? deps.find(({ operation }) => operation.entityType === "OPERATOR"
         && operation.payload.sourceObjectId === p.mainOperatorId)
     : ofType("OPERATOR");
-  const files = deps.filter(({ operation }) => operation.entityType === "PHYSICAL_FILE");
+  const files = [...deps.filter(({ operation }) => operation.entityType === "PHYSICAL_FILE"),
+    ...(p.optionalFileOperationIds ?? []).map((id) => ({ ...attempts.get(id), operation: operations.get(id) }))];
+  const evidence = files.find(({ operation, target }) => target?.id &&
+    p.sourceFileSourceIds?.includes(operation.sourceRowKey));
   return {
     operator: operator?.target,
     project: project?.target ?? round?.target?.project,
@@ -41,7 +44,9 @@ function parentContext(operation, attempts, operations) {
     owner: round?.target ?? project?.target ?? operator?.target,
     parents: deps,
     template: files.find(({ operation }) => operation.sourceRowKey === p.originalFileSourceId)?.target,
-    sourceFile: files.find(({ operation }) => operation.sourceRowKey === p.sourceFileSourceIds?.[0])?.target,
+    sourceFile: evidence?.target,
+    unavailableEvidence: files.some(({ operation, status }) => ["BLOCKED", "FAILED", "AMBIGUOUS", "SKIPPED"].includes(status) &&
+      p.sourceFileSourceIds?.includes(operation.sourceRowKey)),
   };
 }
 
@@ -54,7 +59,7 @@ function aliases(op, context) {
   return keys;
 }
 
-export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity }) {
+export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity, operatorMap = new Map(), baseUrl }) {
   if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, apply, resume or verify.");
   const operationIndex = new Map(plan.operations.map((operation) => [operation.id, operation]));
   const recoveredKeys = new Set((plan.recoveredDependencies ?? []).map(({ key }) => key));
@@ -94,26 +99,11 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       }
     }
   }));
-  const requiredFiles = new Map();
-  for (const operation of plan.operations) {
-    if (operation.entityType !== "DOCUMENT_REQUIREMENT" || operation.payload.fulfillmentMode !== "OPERATOR_TEMPLATE") continue;
-    const original = operation.dependencies.find((id) => operationIndex.get(id)?.entityType === "PHYSICAL_FILE" &&
-      operationIndex.get(id).sourceRowKey === operation.payload.originalFileSourceId);
-    const prepared = artifacts.get(original);
-    const blocker = !original ? operation.id : prepared?.problem || prepared?.asset?.bytes > uploadLimit ||
-      mappings.get(original).blocking.length ? original : null;
-    if (blocker) {
-      const dependencies = requiredFiles.get(operation.sourceObjectId) ?? new Set();
-      dependencies.add(blocker);
-      requiredFiles.set(operation.sourceObjectId, dependencies);
-    }
-  }
-
   async function process(operation, attempts, write) {
     const { id, entityType, payload: source } = operation;
     const identityOnly = entityType === "OPERATOR" ? source.sourceObjectIds.every((key) => recoveredKeys.has(key)) :
       entityType === "OPERATOR_PROJECT" && recoveredKeys.has(operation.sourceObjectId);
-    const { fields, blocking, unsupported } = mappings.get(id);
+    const { fields, blocking, unsupported, skipped, optional, conversion } = mappings.get(id);
     const context = parentContext(operation, attempts, operationIndex);
     const keys = aliases(operation, context);
     let entry;
@@ -121,6 +111,14 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     let actual;
     const { asset, identity: fileIdentity, problem: fileProblem } = artifacts.get(id) ?? {};
     let wrote = false;
+    let request;
+    let operatorOverride;
+    let confirmedOperatorOverride;
+    const runtimeLosses = [];
+
+    function verifiedFile(target) {
+      return asset && { verifiedFileDigest: asset.sha256, verifiedFileTargetId: target.id };
+    }
 
     const record = (status, properties = {}) => {
       entry = registry.save(keys, {
@@ -129,6 +127,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         importKey: source.importKey ?? source.originalSource?.importKey ?? operation.sourceObjectId,
         rowKey: operation.sourceRowKey ?? null,
         entityType,
+        ...(source.sourceOrigins && { sourceOrigins: source.sourceOrigins.map(({ originalValues, ...origin }) => origin) }),
+        ...(source.conditionOrigins && { conditionOrigins: source.conditionOrigins }),
+        ...(confirmedOperatorOverride && { operatorOverride: confirmedOperatorOverride }),
         inputFingerprint: plan.source.fingerprint,
         latestFingerprint: input ?? entry?.latestFingerprint ?? null,
         status,
@@ -137,19 +138,24 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         ...properties,
       });
     };
-    const done = (status, { problems = [], target, differences, fileStatus = asset ? "READY" : undefined } = {}) => ({
-      id, entityType, status, target, sourceObjectId: operation.sourceObjectId, sourceRowKey: operation.sourceRowKey,
-      lookup: actual && { status: actual.status, candidates: actual.candidates },
-      fieldDifferences: differences, problems, unsupported: [...unsupported, ...(actual?.unsupported ?? [])], fileStatus,
-      ...(entityType === "PHYSICAL_FILE" && { file: { name: source.name, originalUrl: source.url,
-        ...(asset && { sha256: asset.sha256, bytes: asset.bytes, via: asset.via, cached: Boolean(asset.cached) }) } }), wrote,
-    });
-    const required = requiredFiles.get(operation.sourceObjectId);
-    const documentBlock = () => {
-      const problem = { ...issue("BLOCKED_DEPENDENCY", "A required operator template must be available before this draft can be written."),
-        dependencies: [...required] };
-      record("BLOCKED", { error: problem });
-      return done("BLOCKED", { problems: [problem] });
+    const done = (status, { problems = [], target, differences, fileStatus = asset ? "READY" : undefined,
+      verifiedParent = false } = {}) => {
+      const losses = [...unsupported, ...runtimeLosses, ...(actual?.unsupported ?? [])];
+      const requiredLoss = ["AMBIGUOUS", "BLOCKED", "FAILED"].includes(status) &&
+        !(conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL" &&
+          problems.every((problem) => problem.code === "FUNDING_RATE_UNREPRESENTABLE"));
+      const mappingCompleteness = requiredLoss ? "BLOCKED" :
+        losses.length || skipped || conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL" ? "PARTIAL" : "FULL";
+      return {
+        id, entityType, status, target, verifiedParent, sourceObjectId: operation.sourceObjectId, sourceRowKey: operation.sourceRowKey,
+        sourceUrl: source.url ?? source.sourceUrl ?? source.originalSource?.url ?? source.sourceOrigins?.[0]?.url,
+        parentUrl: context.owner?.url,
+        lookup: actual && { status: actual.status, candidates: actual.candidates },
+        fieldDifferences: differences, problems, unsupported: losses, fileStatus,
+        mappingCompleteness, conversion, targetFields: request?.payload ?? fields,
+        ...(entityType === "PHYSICAL_FILE" && { file: { name: source.name, originalUrl: source.url,
+          ...(asset && { sha256: asset.sha256, bytes: asset.bytes, via: asset.via, cached: Boolean(asset.cached) }) } }), wrote,
+      };
     };
     const sizeBlock = () => {
       const problem = issue("TARGET_UPLOAD_SIZE_LIMIT", "The verified file exceeds the configured FundPilot upload limit of " + uploadLimit + " bytes.");
@@ -158,14 +164,32 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     };
     try {
       entry = registry.get(keys);
+      if (entityType === "OPERATOR") {
+        const overrides = new Set(source.sourceObjectIds.map((key) => operatorMap.get(key)).filter(Boolean));
+        if (overrides.size > 1 || overrides.size && entry?.operatorOverride && !overrides.has(entry.operatorOverride)) {
+          const problem = issue("OPERATOR_OVERRIDE_CONFLICT", "The manual operator selections disagree with one another or with the saved mapping.");
+          record("AMBIGUOUS", { error: problem });
+          return done("AMBIGUOUS", { problems: [problem] });
+        }
+        operatorOverride = overrides.values().next().value ?? entry?.operatorOverride;
+        if (operatorOverride && entry?.target?.id && operatorOverride !== entry.target.id) {
+          const problem = issue("OPERATOR_OVERRIDE_CONFLICT", "The manual selection differs from the saved FundPilot target.");
+          record("AMBIGUOUS", { error: problem });
+          return done("AMBIGUOUS", { problems: [problem], target: entry.target });
+        }
+      }
       const local = [...operation.blockingConflicts, ...blocking];
       if (fileProblem) {
         record("BLOCKED", { error: fileProblem });
         return done("BLOCKED", { fileStatus: "UNAVAILABLE", problems: [fileProblem, ...local] });
       }
       if (local.length) {
+        if (asset?.bytes > uploadLimit) return sizeBlock();
         record("BLOCKED", { error: local[0] });
         return done("BLOCKED", { problems: local });
+      }
+      if (skipped) {
+        return done("SKIPPED");
       }
       input = semanticInput(operation, fields, asset);
       const missing = context.parents.filter(({ target }) => !target);
@@ -179,12 +203,15 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         record("BLOCKED", { error: problem });
         return done(status, { problems: [problem] });
       }
-      if (entityType === "GEOGRAPHY" && context.round?.operatorId !== context.operator?.id) {
+      if (entityType === "GEOGRAPHY" && (!context.round?.operatorId ||
+          context.operator && context.round.operatorId !== context.operator.id)) {
         const problem = issue("GEOGRAPHY_SCOPE_MISMATCH", "The target recruitment belongs to a different operator.");
         record("BLOCKED", { error: problem });
         return done("BLOCKED", { problems: [problem] });
       }
 
+      if (context.unavailableEvidence) runtimeLosses.push(issue("DOCUMENT_EVIDENCE_FILE_UNAVAILABLE",
+        "Nie można potwierdzić pliku dowodowego. Jego odsyłacz zachowano w źródle."));
       const payload = { ...fields,
         ...(entityType === "RECRUITMENT" && {
           announcementUrl: source.announcementUrl ?? undefined,
@@ -196,13 +223,15 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           ...(context.sourceFile && { sourceFile: context.sourceFile.id }),
         }),
       };
-      const request = { operation, payload, context, asset };
+      request = { operation, payload, context, asset, optional, runtimeLosses, operatorOverride,
+        verifiedFileIds: asset ? registry.verifiedFileIds?.(asset.sha256) ?? [] : [],
+        otherProjectMapped: (target) => registry.targetClaimed(target, "OPERATOR_PROJECT", entry),
+      };
       const recover = () => remote.lookup(request, entry);
       actual = await recover();
       if (!outcomes.has(actual?.status)) throw new MigrationError("INVALID_LOOKUP", "FundPilot returned an unknown discovery result.");
 
       async function mutate(lookup) {
-        if (required?.size) return documentBlock();
         const isFoundation = topLevel.has(entityType);
         const permitted = isFoundation || context.owner?.owned === true;
         if (!permitted || lookup.canWrite === false) {
@@ -228,7 +257,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         }
         const target = { ...actual.target, owned: isFoundation || context.owner?.owned === true };
         record("CREATED", { target, pending: null, baselineFingerprint: input, lastAppliedFingerprint: input,
-          lastVerifiedAt: now() });
+          lastVerifiedAt: now(), ...verifiedFile(target) });
         return done("CREATED", { target, fileStatus: asset ? "UPLOADED_OR_REUSED" : undefined });
       }
 
@@ -244,6 +273,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           record("AMBIGUOUS", { error: problem });
           return done("AMBIGUOUS", { problems: [problem] });
         }
+        if (actual.manualConfirmed) confirmedOperatorOverride = operatorOverride;
         const differences = actual.differences ?? [];
         const changedInput = (!identityOnly && entry?.baselineFingerprint && entry.baselineFingerprint !== input)
           || (entry?.pending && entry.pending.fingerprint !== input);
@@ -255,13 +285,15 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
               "The current FundPilot values differ from the mapped source fields.", differences);
           record("UPDATE_AVAILABLE", { target, lastVerifiedAt: now(), error: problem,
             baselineFingerprint: entry?.baselineFingerprint ?? input });
-          return done("UPDATE_AVAILABLE", { target, differences, problems: [problem] });
+          const verifiedParent = (topLevel.has(entityType) || entityType === "RECRUITMENT_CONDITIONS") &&
+            !differences.includes("projectId") && !actual.canContinue;
+          return done("UPDATE_AVAILABLE", { target, differences, problems: [problem], verifiedParent });
         }
         const pending = entry?.pending?.fingerprint === input;
         const status = mode === "verify" ? "VERIFIED" : pending ? "CREATED" : entry?.target ? "UNCHANGED" : "EXISTS";
         record(status, { target, lastVerifiedAt: now(), pending: null,
           baselineFingerprint: identityOnly ? entry?.baselineFingerprint ?? input : input,
-          ...(pending && target.owned && { lastAppliedFingerprint: input }),
+          ...(pending && target.owned && { lastAppliedFingerprint: input }), ...verifiedFile(target),
         });
         return done(status, { target, fileStatus: asset ? "CONFIRMED" : undefined });
       }
@@ -285,7 +317,6 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         return done("BLOCKED", { problems: [problem] });
       }
       if (asset?.bytes > uploadLimit) return sizeBlock();
-      if (required?.size && (entityType === "RECRUITMENT" || entityType === "OPERATOR_PROJECT")) return documentBlock();
       if (mode === "verify") {
         const problem = issue("TARGET_MISSING", "No matching FundPilot record was found in the complete lookup.");
         record("FAILED", { error: problem });
@@ -317,9 +348,12 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       const review = preflight.get(operation.id);
       const newlyResolved = review.problems.length > 0 && review.problems.every((problem) =>
         problem.code === "BLOCKED_DEPENDENCY" && problem.dependencies?.length &&
-        problem.dependencies.every((id) => execution.get(id)?.target && execution.get(id).status !== "UPDATE_AVAILABLE"));
+        problem.dependencies.every((id) => {
+          const parent = execution.get(id);
+          return parent?.target && (parent.status !== "UPDATE_AVAILABLE" || parent.verifiedParent);
+        }));
       if (["EXISTS", "UNCHANGED", "CREATED"].includes(review.status) ||
-          ["FAILED", "AMBIGUOUS", "BLOCKED"].includes(review.status) && !newlyResolved) {
+          ["FAILED", "AMBIGUOUS", "BLOCKED", "SKIPPED"].includes(review.status) && !newlyResolved) {
         execution.set(operation.id, review);
       } else {
         execution.set(operation.id, await process(operation, execution, true));
@@ -328,15 +362,33 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   }
   const results = [...(apply ? execution : preflight).values()];
   const counts = Object.fromEntries(["NEW", "EXISTS", "CREATED", "UNCHANGED", "UPDATE_AVAILABLE",
-    "AMBIGUOUS", "BLOCKED", "WAITING", "FAILED", "VERIFIED"].map((status) =>
+    "AMBIGUOUS", "BLOCKED", "WAITING", "FAILED", "VERIFIED", "SKIPPED"].map((status) =>
     [status, results.filter((result) => result.status === status).length]));
   const usedServices = new Set(plan.operations.filter(({ entityType }) => entityType === "FUNDING_VARIANT")
     .map(({ payload }) => payload.serviceCategoryId));
   const retainedServices = (plan.serviceCategories ?? []).filter(({ key }) => !usedServices.has(key));
-  const fileCounts = { BURBOT_SQLITE: 0, REMOTE_URL: 0, CACHE: 0, LOCAL_RECOVERY: 0 };
+  const fileCounts = { BURBOT_SQLITE: 0, REMOTE_URL: 0, FIREFOX: 0, CACHE: 0, LOCAL_RECOVERY: 0 };
+  const mappingCounts = { FULL: 0, PARTIAL: 0, BLOCKED: 0 };
+  const reviewCounts = { identity: 0, financing: 0, geography: 0, documents: 0 };
+  const reviewDetails = { ambiguousOperators: 0, ambiguousProjects: 0, representativeRates: 0,
+    confirmedTerytAreas: 0, unsupportedGeographyScopes: 0 };
   const entities = {};
   const fileIssues = [];
   for (const result of results) {
+    mappingCounts[result.mappingCompleteness]++;
+    if (result.status === "AMBIGUOUS") {
+      if (result.entityType === "OPERATOR") reviewDetails.ambiguousOperators++;
+      if (result.entityType === "OPERATOR_PROJECT") reviewDetails.ambiguousProjects++;
+    }
+    if (result.conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL") reviewDetails.representativeRates++;
+    if (result.entityType === "GEOGRAPHY" && result.target) reviewDetails.confirmedTerytAreas++;
+    if (result.conversion.rule === "GEOGRAPHY_SCOPE_RETAINED") reviewDetails.unsupportedGeographyScopes++;
+    if (result.problems.some(({ code }) => code !== "BLOCKED_DEPENDENCY" && code !== "WAITING_FOR_PARENT")) {
+      if (topLevel.has(result.entityType)) reviewCounts.identity++;
+      if (result.entityType === "FUNDING_VARIANT") reviewCounts.financing++;
+      if (result.entityType === "GEOGRAPHY") reviewCounts.geography++;
+      if (["PHYSICAL_FILE", "DOCUMENT_REQUIREMENT"].includes(result.entityType)) reviewCounts.documents++;
+    }
     if (topLevel.has(result.entityType)) {
       const entity = entities[result.entityType] ??= {};
       entity[result.status] = (entity[result.status] ?? 0) + 1;
@@ -349,14 +401,37 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     totalBurbotEntities: plan.provenance?.objects.length ?? null,
     counts, existingFound: results.filter((r) => r.target && r.status !== "CREATED").length,
     verified: results.filter((r) => ["VERIFIED", "CREATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,
-    entities, fileCounts, fileFailures: fileIssues.length,
+    entities, fileCounts, mappingCounts, reviewCounts, reviewDetails, fileFailures: fileIssues.length,
     missingReferences: plan.missingReferences.length,
     unsupportedFields: (plan.retainedFields?.length ?? 0) + retainedServices.length
       + results.reduce((sum, r) => sum + r.unsupported.length, 0),
     exportScope: plan.missingReferences.length ? "MISSING_DEPENDENCIES" : "NOT_DECLARED",
   };
+  const content = results.filter((row) => row.mappingCompleteness !== "FULL").map((row) => {
+    const operation = operationIndex.get(row.id);
+    const payload = operation.payload;
+    const sourceLinks = [...new Set([row.file?.originalUrl, row.sourceUrl,
+      ...(payload.sourceOrigins ?? []).map(({ url }) => url)].map((url) => webUrl(url)?.href).filter(Boolean))];
+    const targetLinks = [row.target?.url, ...(row.lookup?.candidates ?? []).map(({ url }) => url), row.parentUrl]
+      .map(webUrl).filter((url) => url?.origin === webUrl(baseUrl)?.origin && url?.pathname.startsWith("/dashboard/"))
+      .map((url) => url.href);
+    const originalValues = payload.sourceOrigins?.[0]?.originalValues ?? (row.entityType === "OPERATOR"
+      ? payload.sources.map((source) => ({ objectKey: source.sourceObjectId, values: source.sourceFields,
+        contacts: source.contacts, url: source.originalSource.url }))
+      : payload.sourceFields ?? payload);
+    return { id: row.id, entityType: row.entityType, sourceObjectKey: row.sourceObjectId,
+      sourceRowKey: row.sourceRowKey, mappingCompleteness: row.mappingCompleteness, status: row.status,
+      originalValues, sourceOrigins: payload.sourceOrigins ?? payload.conditionOrigins,
+      ...(payload.operatorAssignments && { sourceOperatorAssignments: payload.operatorAssignments }),
+      sourceLinks, targetLinks: [...new Set(targetLinks)], selectedTargetValues: row.targetFields,
+      conversion: row.conversion, unsupportedFields: row.unsupported, problems: row.problems };
+  });
   return {
     "summary.json": summary,
+    "effective-recruitments.json": { version: 1, source: plan.source, recruitments: plan.effectiveRecruitments ?? [] },
+    "mapping-losses.json": { version: 1, source: plan.source, operations: content,
+      unplaced: plan.inheritanceLosses ?? [], retainedSourceFields: plan.retainedFields ?? [],
+      sourceIssues: [...plan.blockingIssues, ...(plan.sourceWarnings ?? [])], retainedServices },
     "plan.json": { ...plan, operations: plan.operations.map((operation) => ({
       ...operation, targetFields: mappings.get(operation.id).fields, reconciliation: preflight.get(operation.id),
     })) },
@@ -365,11 +440,12 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     "reconciliation.json": [...preflight.values()],
     "execution.json": [...execution.values()],
     "verification.json": results.map((r) => ({
-      id: r.id, status: r.status, target: r.target, differences: r.fieldDifferences ?? [],
+      id: r.id, status: r.status, mappingCompleteness: r.mappingCompleteness, target: r.target, differences: r.fieldDifferences ?? [],
       problems: r.problems, unsupported: r.unsupported, file: r.file,
     })),
     "issues.json": { version: 1, source: plan.source, unavailableFiles: fileIssues,
-      sourceIssues: plan.blockingIssues, operations: results.filter((row) => row.problems.length || row.unsupported.length),
+      sourceIssues: [...plan.blockingIssues, ...(plan.sourceWarnings ?? [])],
+      operations: results.filter((row) => row.problems.length || row.unsupported.length),
       unmapped: plan.retainedFields ?? [], retainedServices },
   };
 }

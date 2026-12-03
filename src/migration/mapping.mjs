@@ -1,16 +1,9 @@
 import { operationId } from "./planner.mjs";
 import { comparableUrl, normalized, supplied, webUrl } from "./support.mjs";
+import { decimal, mapFundingVariant } from "./funding-mapping.mjs";
+import { geographicIdentity } from "./geography-mapping.mjs";
 
 const status = { PLANOWANY: "upcoming", OGLOSZONY: "upcoming", AKTYWNY: "active", ZAMKNIETY: "closed" };
-const size = { MICRO: "mikro", SMALL: "male", MEDIUM: "srednie", LARGE: "duze" };
-const category = {
-  NON_PUBLIC_FINANCE_EMPLOYER: "employer_non_jsfp",
-  PUBLIC_FINANCE_EMPLOYER: "employer_jsfp",
-  ENTERPRISE: "enterprise",
-  B2C: "individual",
-  NGO: "ngo",
-};
-const contribution = { CASH: "monetary", WAGES: "salary" };
 const requirements = { REQUIRED: "required", CONDITIONAL: "conditional", INFORMATIONAL: "informational" };
 const signatures = { NOT_REQUIRED: "not_required", REQUIRED_FILE: "required_file", EXTERNAL_OPERATOR: "external_operator" };
 const responsibility = { CLIENT: "client", FUNDPILOT: "fundpilot", SHARED: "shared" };
@@ -33,7 +26,7 @@ export function aliasesFor(operation) {
     ...p.sourceObjectIds.map((key) => operationId(entityType, key))])].sort();
   if (entityType === "OPERATOR_PROJECT") return [...new Set([id, ...p.scopedOperatorAssignments
     .filter((a) => a.operatorId).map((a) => operationId(entityType, operation.sourceObjectId, a.operatorId))])].sort();
-  return [id];
+  return [...new Set([id, ...(p.equivalentRowKeys ?? []).map((key) => operationId(entityType, key))])];
 }
 
 export function valuesDiffer(wanted, actual) {
@@ -55,21 +48,13 @@ export function valuesDiffer(wanted, actual) {
   });
 }
 
-function decimal(value) {
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value === "string" && /^\d+(?:\.\d+)?$/u.test(value)) {
-    const number = Number(value);
-    return Number.isFinite(number) ? number : null;
-  }
-  return null;
-}
-
-function fixedRate(rates) {
-  const { exact, min, max } = rates;
-  const rate = supplied(exact) ? decimal(exact) : (supplied(min) && supplied(max) && decimal(min) === decimal(max)
-    ? decimal(min) : null);
-  if (rate === null || !Number.isFinite(rate) || rate < 0 || rate > 100) return null;
-  return Object.values(rates).every((value) => !supplied(value) || decimal(value) === rate) ? rate : null;
+function primaryContact(operator, kind) {
+  const values = operator.sources.flatMap(({ contacts }) => contacts.filter((contact) => contact.kind === kind)
+    .map(({ value }) => value)).filter(Boolean);
+  const valid = kind === "EMAIL" ? (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/u.test(value) :
+    (value) => /^\+?[\d(). -]+$/u.test(value) && /^\d{6,15}$/u.test(value.replace(/\D/gu, ""));
+  return { chosen: values.find(valid), values: [...new Set(values.map((value) =>
+    kind === "EMAIL" ? normalized(value) : value.replace(/\D/gu, "")))] };
 }
 
 export function mapOperation(operation, sourceOperations) {
@@ -88,32 +73,42 @@ export function mapOperation(operation, sourceOperations) {
     }
   };
   const docMeta = p.sourceFields?.portableMetadata;
-  let fields;
+  const optional = [];
+  let fields, conversion, skipped;
+  for (const warning of operation.validationWarnings) {
+    if (warning.optional || ["INVALID_EVIDENCE", "DOCUMENT_EVIDENCE_FILE_UNAVAILABLE"].includes(warning.code) ||
+        /^(?:evidence|source_references)\./u.test(warning.field ?? "")) unsupported.push(warning);
+  }
   switch (entityType) {
     case "OPERATOR": {
-      const sf = p.sourceFields;
-      // The form has only one email and one phone. Conflicting choices are preserved for review.
-      const oneContact = (kind) => new Set(p.contacts.filter((c) => c.kind === kind && c.value)
-        .map((c) => kind === "EMAIL" ? normalized(c.value) : c.value.replace(/\D/gu, ""))).size <= 1;
-      const websites = new Set(p.sources.map((row) => comparableUrl(row.website)).filter(Boolean));
-      fields = { name: p.name, website: websites.size === 1 && comparableUrl(p.website) ? p.website : null,
-        email: oneContact("EMAIL") ? p.email : null, phone: oneContact("PHONE") ? p.phone : null };
-      if (websites.size > 1 || (p.website && !fields.website)) retain("website", "Choose one valid website for the operator.");
-      if (!oneContact("EMAIL")) retain("contacts.EMAIL", "Choose one primary email for the single target field.");
-      if (!oneContact("PHONE")) retain("contacts.PHONE", "Choose one primary phone for the single target field.");
+      const email = primaryContact(p, "EMAIL"), phone = primaryContact(p, "PHONE");
+      const sites = p.sources.map(({ website }) => website).filter((value) =>
+        webUrl(value) && !p.rejectedWebsites?.includes(value));
+      const websites = new Map(sites.map((value) => [comparableUrl(value), value]));
+      fields = { name: p.name, website: websites.size === 1 ? sites[0] : undefined, email: email.chosen, phone: phone.chosen };
+      if (p.rejectedWebsites?.length) retain("website", "Adres strony programu zachowano w źródle. Potwierdź witrynę operatora, jeśli jest potrzebna.");
+      if (websites.size > 1 || p.website && !sites.length && !p.rejectedWebsites?.length) {
+        retain("website", "Brak jednego potwierdzonego adresu witryny operatora.");
+      }
+      for (const [kind, { values, chosen }] of [["EMAIL", email], ["PHONE", phone]]) {
+        if (values.length > 1 || values.length && !chosen) retain("contacts." + kind, "Pole docelowe przyjmuje jeden poprawny kontakt. Zachowano wszystkie wartości źródłowe.");
+      }
       for (const contact of p.contacts) {
-        if (!["EMAIL", "PHONE"].includes(contact.kind) || !contact.value) {
-          retain("contacts", "A contact type or value cannot be represented by the operator form.");
-        }
+        if (!["EMAIL", "PHONE"].includes(contact.kind) || !contact.value) retain("contacts");
       }
       for (const source of p.sources) unmapped(source.sourceFields, ["name", "website", "phone", "telefon", "email"]);
-      if (p.originalSource.url) retain("source_url");
+      if (p.sources.some(({ originalSource }) => originalSource.url)) retain("source_url");
+      conversion = { rule: "OPERATOR_PRIMARY_CONTACTS" };
       break;
     }
     case "OPERATOR_PROJECT":
       fields = { name: p.name };
-      unmapped(p.sourceFields, ["name", "operator_id"]);
+      unmapped(p.sourceFields, ["name", "operator_id", "eligible_entities", "funding_rules",
+        "funding_conditions", "application_instructions", "funding_verified_at", "funding_verification_url"]);
       if (p.originalSource.url) retain("source_url");
+      if (p.operatorAssignments.some((a) => a.assignmentType === "DODATKOWY")) retain("operators.DODATKOWY",
+        "Projekt w FundPilot należy do operatora głównego. Dodatkowe przypisania zachowano w źródle.");
+      conversion = { rule: "PROJECT_MAIN_OPERATOR" };
       break;
     case "SHARED_PROJECT_RELATIONSHIP":
       fields = { name: p.name, code: p.projectCode };
@@ -129,86 +124,90 @@ export function mapOperation(operation, sourceOperations) {
       const { startDate, endDate, startTime, endTime } = dates.exact;
       const project = sourceOperations.get(source.operatorProjectOperationId)?.payload;
       const official = source.identifiers.official;
+      const conditionText = (key, field) => {
+        if (typeof p[key] === "string") return p[key].trim() || null;
+        if (supplied(p[key])) retain(field, "Źródło nie zawiera tekstu dla tego pola formularza.");
+        return null;
+      };
+      const fundingRules = conditionText("fundingRules", "funding_rules");
+      const fundingConditions = conditionText("fundingConditions", "funding_conditions");
       fields = {
         program: project?.name, programCode: project?.code,
         officialState: official ? "provided" : null, official, operatorStatus: enumValue(status, sourceStatus),
         startDate, endDate, startAt: startDate && startTime ? startDate + "T" + startTime : null,
         endAt: endDate && endTime ? endDate + "T" + endTime : null,
-        closing: endDate && closing.continuous !== true ? "dated" : null,
+        closing: endDate ? "dated" : closing.continuous === true ? "no_deadline" : null,
         announcementUrl: webUrl(announcementUrl) ? announcementUrl : null,
-        eligible: p.eligibleEntities, aidConditions: p.fundingConditions, application: p.applicationInstructions,
+        eligible: conditionText("eligibleEntities", "eligible_entities"), aidConditions: fundingConditions,
+        application: conditionText("applicationInstructions", "application_instructions"),
       };
-      if (p.fundingRules && p.fundingRules !== p.fundingConditions) retain("funding_rules");
-      if (!fields.aidConditions && p.fundingRules) fields.aidConditions = p.fundingRules;
+      if (fundingRules && (!fields.aidConditions ||
+          p.conditionOrigins?.fundingRules?.kind === "RECRUITMENT" && p.conditionOrigins?.fundingConditions?.kind === "PROJECT")) {
+        fields.aidConditions = fundingRules;
+      }
+      if (fundingRules && fundingRules !== fields.aidConditions) retain("funding_rules");
+      if (fundingConditions && fundingConditions !== fields.aidConditions) retain("funding_conditions");
       if (sourceStatus && !fields.operatorStatus) retain("status");
       if (announcementUrl && !fields.announcementUrl) retain("urlOgloszenia", "The announcement URL is invalid.");
       if (startTime && !startDate) retain("godzinaRozpoczecia");
       if (endTime && !endDate) retain("godzinaZakonczenia");
+      if (closing.continuous === true && endDate) retain("continuous",
+        "Źródło podaje datę zakończenia i tryb ciągły. Dokładna data ma pierwszeństwo w formularzu.");
       const aid = { DE_MINIMIS: "de_minimis", GBER_TRAINING: "gber_training", MIXED: "mixed", OTHER: "other" };
-      if (source.sourceFields.aid_basis) {
-        fields.aidBasis = enumValue(aid, source.sourceFields.aid_basis);
+      const aidBasis = p.aidBasis ?? source.sourceFields.aid_basis;
+      if (aidBasis) {
+        fields.aidBasis = enumValue(aid, aidBasis);
         if (!fields.aidBasis) retain("aid_basis");
       }
       unmapped(source.sourceFields, ["project_id", "operator_id", "external_number", "source_number", "status",
         "dataRozpoczeciaOd", "godzinaRozpoczecia", "dataZakonczeniaDo", "godzinaZakonczenia",
         "urlOgloszenia", "announcement_url", "eligible_entities", "funding_rules", "funding_conditions",
-        "application_instructions", "aid_basis"]);
+        "application_instructions", "aid_basis", "continuous", "funding_verified_at", "funding_verification_url"]);
+      if (p.fundingVerifiedAt) retain("funding_verified_at");
+      if (p.fundingVerificationUrl) retain("funding_verification_url");
       for (const issue of dates.issues) retain(issue.field, issue.message);
+      optional.push("program", "programCode", "startAt", "endAt", "announcementUrl", "aidBasis",
+        "eligible", "aidConditions", "application");
+      conversion = { rule: "EXPLICIT_RECRUITMENT_CONDITIONS", fieldOrigins: p.conditionOrigins };
       break;
     }
     case "FUNDING_VARIANT": {
-      const companySize = enumValue(size, p.companySize);
-      const applicant = companySize ? "enterprise" :
-        enumValue(category, p.applicantCategory ?? p.companySize);
-      if (!applicant || (p.applicantCategory && enumValue(category, p.applicantCategory) !== applicant)) {
-        reject("APPLICANT_CATEGORY_UNSUPPORTED", "company_size",
-          "The source category has no equivalent confirmed FundPilot option.");
-      }
-      const rate = fixedRate(p.subsidyPercent);
-      if (rate === null) reject("FUNDING_RATE_UNREPRESENTABLE", "refund_percent",
-        "FundPilot's single subsidy level requires an explicitly fixed source rate.");
-      const form = enumValue(contribution, p.ownContribution.form);
-      if (!form && supplied(p.ownContribution.form) && p.ownContribution.form !== "UNSPECIFIED") {
-        reject("CONTRIBUTION_UNSUPPORTED", "own_contribution_form", "The contribution form has no verified target option.");
-      }
-      fields = { applicant, companySize, service: p.serviceCategory?.label, rate, contribution: form,
-        companyCap: decimal(p.capsPln.perCompany), personCap: decimal(p.capsPln.perPerson), notes: p.notes };
-      for (const [field, value] of [["companyCap", p.capsPln.perCompany], ["personCap", p.capsPln.perPerson]]) {
-        if (supplied(value) && (fields[field] === null || fields[field] < 0)) {
-          reject("INVALID_MONETARY_LIMIT", field, "The recorded cap must be a nonnegative amount in PLN.");
-        }
-      }
-      unmapped(p.sourceFields, ["id", "objectId", "importKey", "variant_no", "company_size", "service_category_id",
-        "applicant_category", "refund_percent", "refund_percent_min", "refund_percent_avg", "refund_percent_max",
-        "refund_percent_base", "refund_percent_standard", "own_contribution_form", "max_amount_pln",
-        "max_per_person_pln", "notes"]);
-      if (p.sourceFields.service_category_id && !fields.service) {
-        reject("SERVICE_CATEGORY_UNAVAILABLE", "service", "The referenced service label is missing.");
-      }
+      ({ fields, conversion } = mapFundingVariant(p, { retain, reject, unmapped }));
+      optional.push("notes");
       break;
     }
     case "GEOGRAPHY": {
-      const patterns = { WOJEWODZTWO: /^\d{2}$/u, POWIAT: /^\d{4}$/u,
-        MIASTO_NA_PRAWACH_POWIATU: /^\d{4}$/u, GMINA: /^\d{6}[123]$/u, PODREGION: /^PL[A-Z0-9]{3}$/u };
-      const code = p.terytCode || p.nutsCode;
-      if (!p.name || !enumValue(patterns, p.type)?.test(code) ||
-          (p.type === "PODREGION" ? p.terytCode || !p.nutsCode : p.nutsCode || !p.terytCode)) {
-        reject("GEOGRAPHY_IDENTITY_UNSUPPORTED", "terytCode/nutsCode", "Supply the canonical geographic name and code.");
-      }
-      const condition = operation.dependencies.map((id) => sourceOperations.get(id))
-        .find((op) => op?.entityType === "RECRUITMENT_CONDITIONS");
-      const round = sourceOperations.get(condition?.dependencies[0]);
+      const direct = operation.dependencies.map((id) => sourceOperations.get(id));
+      const conditions = direct.find((op) => op?.entityType === "RECRUITMENT_CONDITIONS");
+      const round = direct.find((op) => op?.entityType === "RECRUITMENT") ?? sourceOperations.get(conditions?.dependencies[0]);
       const assigned = round?.payload.operatorAssignments
         .find((a) => a.operatorId === p.operatorId)?.canonicalOperatorId;
-      if (!assigned || assigned !== round?.payload.mainOperatorId) {
-        reject("GEOGRAPHY_SCOPE_UNSUPPORTED", "operator", "The recorded form supports the recruitment's primary operator scope.");
+      const verifiedScope = p.mainScope ?? (round && (p.operatorId ? assigned && assigned === round.payload.mainOperatorId :
+        round.payload.operatorAssignments.length === 1));
+      if (!verifiedScope) {
+        retain("operator", "Warunek geograficzny jest poza potwierdzonym zakresem operatora głównego naboru.");
+        conversion = { rule: "GEOGRAPHY_SCOPE_RETAINED" };
+        skipped = true;
+        break;
       }
-      fields = { name: p.name, code, role: p.role };
+      const identity = geographicIdentity(p);
+      if (!identity) {
+        retain(p.nutsCode ? "nutsCode" : "terytCode",
+          "Brak potwierdzonego odpowiednika TERYT dla tego obszaru. Zachowano warunek źródłowy.");
+        conversion = { rule: "GEOGRAPHY_IDENTITY_RETAINED" };
+        skipped = true;
+        break;
+      }
+      fields = { name: identity.name, code: identity.code, role: p.role };
+      conversion = { rule: identity.rule, reference: identity.reference, sourceNuts: p.nutsCode };
+      if (p.nutsCode) retain("nutsCode", "Kod NUTS zachowano w źródle. FundPilot potwierdza nazwę i TERYT.");
       break;
     }
     case "PHYSICAL_FILE": {
       fields = { purpose: enumValue(purpose, p.purpose), hasFields: p.hasFields };
-      if (p.purpose && !fields.purpose) reject("FILE_PURPOSE_UNSUPPORTED", "purpose", "Review the file classification.");
+      if (p.unplaced) reject("RECRUITMENT_PLACEMENT_UNCONFIRMED", "objectId", "Plik zachowano do ustalenia jego przypisania do naboru.");
+      if (p.purpose && !fields.purpose) retain("purpose", "Oryginalną klasyfikację pliku zachowano w raporcie.");
+      optional.push("purpose", "hasFields");
       if (docMeta) unmapped(docMeta, ["purpose", "has_fields", "display_name", "client_requirement",
         "signature_requirement", "intended_use", "condition", "source_url", "source_description",
         "delivery_stage", "responsibility", "required_evidence"]);
@@ -228,19 +227,23 @@ export function mapOperation(operation, sourceOperations) {
       if (p.responsibility && !fields.responsibility) retain("responsibility");
       if (p.sourceUrl && !fields.sourceUrl) retain("source_url");
       if (p.sourceFileSourceIds.length > 1) {
-        reject("DOCUMENT_MULTI_SOURCE_UNSUPPORTED", "source_files", "The recorded target field accepts one source file.");
+        retain("source_files", "FundPilot udostępnia jedno pole źródła. Pozostałe odsyłacze zachowano w raporcie.");
       }
       if (docMeta) {
         if (fields.mode === "without_operator_template") unmapped(docMeta, ["display_name", "intended_use",
           "client_requirement", "signature_requirement", "condition", "delivery_stage", "responsibility",
           "required_evidence", "source_url", "source_description"]);
       }
+      optional.push("purpose", "stage", "responsibility", "evidence", "sourceUrl", "description", "version", "sourceFile");
+      if (p.requirement !== "CONDITIONAL") optional.push("condition");
+      if (p.signatureRequirement !== "REQUIRED_FILE" && p.signatureRequirement !== "EXTERNAL_OPERATOR") optional.push("signature");
       break;
     }
     default:
       reject("UNSUPPORTED_OPERATION", "entityType", "No confirmed FundPilot mapping exists.");
   }
-  return { fields: present(fields ?? {}), blocking, unsupported };
+  return { fields: present(fields ?? {}), blocking, unsupported, optional, skipped: Boolean(skipped),
+    conversion: conversion ?? { rule: "DIRECT_FIELDS" } };
 }
 
 export function scopedDuplicateKey(operation, fields) {
@@ -253,7 +256,7 @@ export function scopedDuplicateKey(operation, fields) {
     case "DOCUMENT_REQUIREMENT":
       return [operation.entityType, operation.sourceObjectId, normalized(fields.label), fields.mode];
     case "GEOGRAPHY":
-      return [operation.entityType, operation.sourceObjectId, fields.code, fields.role];
+      return fields.code ? [operation.entityType, operation.sourceObjectId, fields.code, fields.role] : null;
     case "FUNDING_VARIANT":
       return [operation.entityType, operation.sourceObjectId, fields];
     default:

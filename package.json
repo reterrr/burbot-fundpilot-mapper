@@ -11,8 +11,9 @@
     "start": "node src/mapper.mjs",
     "migration:plan": "node src/cli.mjs",
     "test": "node --test test/*.test.mjs",
-    "browser:install": "playwright install chromium",
+    "browser:install": "playwright install chromium firefox",
     "test:browser": "node --test verification/mock-ui.test.mjs",
+    "test:firefox": "node --test verification/firefox.test.mjs",
     "test:live": "node --test verification/live-fundpilot.test.mjs",
     "auth:save": "playwright codegen --save-storage=.auth/fundpilot.json"
   },
