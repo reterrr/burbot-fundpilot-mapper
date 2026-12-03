@@ -54,7 +54,9 @@ function problemText(row) {
 }
 
 export function formatMigrationReview(reports, { baseUrl, limit = 30 } = {}) {
-  const rows = reports["execution.json"] ?? reports["reconciliation.json"] ?? [];
+  // plan and verify leave execution.json empty; use their read-only reconciliation instead.
+  const executed = reports["execution.json"] ?? [];
+  const rows = executed.length ? executed : (reports["reconciliation.json"] ?? []);
   const byId = new Map(rows.map((row) => [row.id, row]));
   const direct = rows.filter((row) => problems.has(row.status) &&
     !row.problems?.some((problem) => problem.code === "BLOCKED_DEPENDENCY"));
