@@ -45,7 +45,7 @@ const choose = (form, label) => form.querySelector('select[name="' + label + '"]
 export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
   const state = {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
-    operatorFailure: false, projectFailure: false, loseOperatorResponse: false,
+    operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false,
   };
   let nextId = 700;
@@ -252,11 +252,19 @@ globalThis.readDetails=()=>{
         (offset + 1 < state.operators.length
           ? '<a href="' + admin + '?view=institutions&page=' + (offset + 1) + '">Następna strona</a>'
           : '<button disabled>Następna strona</button>') : "";
-      return send(field("operator-search", "Szukaj operatorów") +
+      // FundPilot uses aria-current="page" for global navigation and the
+      // active Operatorzy tab, even when there is no list pagination.
+      const navigation = '<nav aria-label="Główna nawigacja">' +
+        '<a aria-current="page" href="/dashboard/admin/funding">Zarządzanie naborami</a></nav>' +
+        '<div role="tablist"><button type="button" role="tab" aria-current="page">Operatorzy</button></div>';
+      const opaquePagination = state.opaqueOperatorPagination
+        ? '<nav aria-label="Paginacja"><button type="button" aria-current="page">1</button>' +
+          '<button type="button">2</button></nav>' : "";
+      return send(navigation + field("operator-search", "Szukaj operatorów") +
         (rows.length ? '<table><tbody>' + rows.map((r) => '<tr><td onclick="this.nextElementSibling.firstChild.hidden=false">' + html(r.name) +
           '</td><td><a ' + (state.hideOperatorEdit ? 'hidden ' : '') + 'href="' +
           operatorPath(r.id) + '">Edytuj operatora ' + html(r.name) + '</a></td></tr>').join("") +
-          '</tbody></table>' + pagination : '<p>Brak operatorów</p>'));
+          '</tbody></table>' + pagination : '<p>Brak operatorów</p>') + opaquePagination);
     }
     if (url.pathname === admin) {
       return send(field("round-search", "Szukaj naboru", "", "search") + (state.rounds.length ?
