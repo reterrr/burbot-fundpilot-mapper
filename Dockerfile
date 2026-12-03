@@ -5,7 +5,13 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+# Bootstrap HTTPS on slim images without a system CA bundle.
+RUN if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then \
+      mkdir -p /etc/ssl/certs \
+      && node -e 'process.stdout.write(require("node:tls").rootCertificates.join("\n") + "\n")' \
+        > /etc/ssl/certs/ca-certificates.crt; \
+    fi \
+    && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && npm ci --omit=dev --no-audit --no-fund \
     && npx --no-install playwright install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/* /root/.npm \
