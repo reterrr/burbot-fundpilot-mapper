@@ -37,7 +37,7 @@ async function fixture(t) {
     try {
       if (compose) {
         await exec("docker", ["compose", "--project-directory", directory, "-f", join(cwd, "compose.yaml"),
-          "-p", "fundpilot-mapper-ci", "run", "--rm", "--no-build", "mapper",
+          "-p", "fundpilot-mapper-ci", "run", "--rm", "mapper",
           "--mode", mode, "--local-files", "/input/files",
           ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])],
         { cwd, signal: t.signal, timeout: 85000, env: { ...process.env, FUNDPILOT_URL: baseUrl } });
@@ -63,7 +63,8 @@ async function fixture(t) {
     return { summary: await report("summary"), execution: await report("execution"),
       verification: await report("verification"), reconciliation: await report("reconciliation") };
   }
-  return { ...remote, run, put: (data) => writeFile(file, JSON.stringify(data)) };
+  return { ...remote, run, put: (data) => writeFile(file, JSON.stringify(data)),
+    removeLocalTemplate: () => rm(join(directory, "imports/files/application.pdf")) };
 }
 
 test("plan, apply, verify and repeated apply through the recorded form controls", { timeout: 150_000 }, async (t) => {
@@ -99,8 +100,11 @@ test("plan, apply, verify and repeated apply through the recorded form controls"
   assert.equal(noTemplate.evidence, "Karta usługi z BUR");
   const writes = app.state.writes.length;
   assert.ok(app.state.writes.every(({ action }) => ["operator", "project", "round", "conditions", "upload", "docs"].includes(action)));
+  // Reuse the verified bytes in the durable cache after the recovery directory is emptied.
+  await app.removeLocalTemplate();
   const again = await app.run("apply");
   assert.equal(again.summary.counts.UNCHANGED, 11);
+  assert.equal(again.execution.find((item) => item.entityType === "PHYSICAL_FILE").file.cached, true);
   assert.equal(app.state.writes.length, writes);
   assert.equal((await app.run("verify")).summary.counts.VERIFIED, 11);
   round.values.eligible = "Ręczna zmiana";
@@ -160,4 +164,38 @@ test("restart searches for a committed write whose response was lost", { timeout
   await app.put(batch);
   assert.equal((await app.run("apply")).execution[0].status, "UPDATE_AVAILABLE");
   assert.equal(app.state.writes.length, 1);
+});
+
+test("a failed project lookup allows an independent operator but blocks project and round writes", {
+  timeout: 100_000,
+}, async (t) => {
+  const app = await fixture(t);
+  await app.put(await input());
+  app.state.projectFailure = true;
+  const result = await app.run("apply", 2);
+  assert.deepEqual(app.state.writes.map((write) => write.action), ["operator"]);
+  assert.equal(result.execution.find((row) => row.entityType === "OPERATOR_PROJECT").lookup.status, "LOOKUP_FAILED");
+  assert.equal(result.execution.find((row) => row.entityType === "RECRUITMENT").status, "BLOCKED");
+});
+
+test("resume attaches the confirmed draft to the correct project after an interrupted creation", {
+  timeout: 100_000,
+}, async (t) => {
+  const app = await fixture(t);
+  const batch = await input();
+  const [round] = batch.objects;
+  delete round.financing;
+  delete round.geography;
+  delete round.files;
+  await app.put(batch);
+  app.state.loseRoundResponse = true;
+  const first = await app.run("apply", 2);
+  assert.equal(first.execution.find((row) => row.entityType === "RECRUITMENT").status, "FAILED");
+  assert.equal(app.state.rounds.length, 1);
+  assert.equal(app.state.rounds[0].values.programId, undefined);
+  const resumed = await app.run("resume");
+  assert.equal(resumed.execution.find((row) => row.entityType === "RECRUITMENT").status, "CREATED");
+  assert.equal(app.state.rounds.length, 1);
+  assert.equal(app.state.rounds[0].values.programId, app.state.projects[0].id);
+  assert.equal((await app.run("verify")).summary.counts.VERIFIED, 4);
 });

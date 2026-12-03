@@ -84,6 +84,7 @@ export async function migrate({ plan, remote, registry, files, mode }) {
     let input;
     let actual;
     let asset;
+    let fileIdentity;
     let wrote = false;
 
     const record = (status, properties = {}) => {
@@ -96,6 +97,7 @@ export async function migrate({ plan, remote, registry, files, mode }) {
         inputFingerprint: plan.source.fingerprint,
         latestFingerprint: input ?? entry?.latestFingerprint ?? null,
         status,
+        ...(asset && { fileArtifact: { sha256: asset.sha256, identity: fileIdentity } }),
         error: null,
         ...properties,
       });
@@ -103,7 +105,8 @@ export async function migrate({ plan, remote, registry, files, mode }) {
     const done = (status, { problems = [], target, differences, fileStatus } = {}) => ({
       id, entityType, status, target,
       lookup: actual && { status: actual.status, candidates: actual.candidates },
-      fieldDifferences: differences, problems, unsupported: [...unsupported, ...(actual?.unsupported ?? [])], fileStatus, wrote,
+      fieldDifferences: differences, problems, unsupported: [...unsupported, ...(actual?.unsupported ?? [])], fileStatus,
+      ...(asset && { file: { sha256: asset.sha256, bytes: asset.bytes, cached: Boolean(asset.cached) } }), wrote,
     });
     try {
       entry = registry.get(keys);
@@ -113,7 +116,11 @@ export async function migrate({ plan, remote, registry, files, mode }) {
         return done("BLOCKED", { problems: local });
       }
       if (entityType === "PHYSICAL_FILE") {
-        if (!artifacts.has(id)) artifacts.set(id, Promise.resolve().then(() => files.prepare(source)));
+        fileIdentity = semanticInput(operation, fields);
+        const cachedDigest = entry?.fileArtifact?.identity === fileIdentity ? entry.fileArtifact.sha256 : undefined;
+        if (!artifacts.has(id)) {
+          artifacts.set(id, Promise.resolve().then(() => files.prepare(source, { cachedDigest })));
+        }
         try {
           asset = await artifacts.get(id);
         } catch (error) {
@@ -218,7 +225,7 @@ export async function migrate({ plan, remote, registry, files, mode }) {
         return done(status, { target, fileStatus: asset ? "CONFIRMED" : undefined });
       }
       if (actual.status === "AMBIGUOUS" || actual.status === "LOOKUP_FAILED") {
-        const status = actual.status === "AMBIGUOUS" ? "AMBIGUOUS" : "FAILED";
+        const status = actual.status === "AMBIGUOUS" ? "AMBIGUOUS" : actual.unsupportedSurface ? "BLOCKED" : "FAILED";
         const problem = actual.problem ?? issue(actual.status, "A unique FundPilot identity could not be confirmed.");
         record(status, { error: problem });
         return done(status, { problems: [problem] });
@@ -277,6 +284,9 @@ export async function migrate({ plan, remote, registry, files, mode }) {
   const counts = Object.fromEntries(["NEW", "EXISTS", "CREATED", "UNCHANGED", "UPDATE_AVAILABLE",
     "AMBIGUOUS", "BLOCKED", "WAITING", "FAILED", "VERIFIED"].map((status) =>
     [status, results.filter((result) => result.status === status).length]));
+  const retainedServices = (plan.serviceCategories ?? []).filter(({ key }) =>
+    !plan.operations.some((operation) => operation.entityType === "FUNDING_VARIANT" &&
+      operation.payload.serviceCategoryId === key));
   const summary = {
     version: 1, mode, source: plan.source, operations: results.length,
     totalBurbotEntities: plan.provenance?.objects.length ?? null,
@@ -284,7 +294,8 @@ export async function migrate({ plan, remote, registry, files, mode }) {
     verified: results.filter((r) => ["VERIFIED", "CREATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,
     fileFailures: results.filter((r) => ["UNAVAILABLE", "UNCONFIRMED"].includes(r.fileStatus)).length,
     missingReferences: plan.missingReferences.length,
-    unsupportedFields: (plan.retainedFields?.length ?? 0) + results.reduce((sum, r) => sum + r.unsupported.length, 0),
+    unsupportedFields: (plan.retainedFields?.length ?? 0) + retainedServices.length
+      + results.reduce((sum, r) => sum + r.unsupported.length, 0),
     exportScope: plan.missingReferences.length ? "MISSING_DEPENDENCIES" : "NOT_DECLARED",
   };
   return {
@@ -292,13 +303,13 @@ export async function migrate({ plan, remote, registry, files, mode }) {
     "plan.json": { ...plan, operations: plan.operations.map((operation) => ({
       ...operation, targetFields: mappings.get(operation.id).fields, reconciliation: preflight.get(operation.id),
     })) },
-    "conflicts.json": { source: plan.blockingIssues, unmapped: plan.retainedFields,
+    "conflicts.json": { source: plan.blockingIssues, unmapped: plan.retainedFields, retainedServices,
       entities: results.filter((row) => row.problems.length || row.unsupported.length) },
     "reconciliation.json": [...preflight.values()],
     "execution.json": [...execution.values()],
     "verification.json": results.map((r) => ({
       id: r.id, status: r.status, target: r.target, differences: r.fieldDifferences ?? [],
-      problems: r.problems, unsupported: r.unsupported,
+      problems: r.problems, unsupported: r.unsupported, file: r.file,
     })),
   };
 }

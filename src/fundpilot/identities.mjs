@@ -190,7 +190,9 @@ export async function findExistingSharedProject(page, project, {
     await navigate(page, PATH.library, origin);
     await labeled(page, "Projekt operatora").waitFor();
     const shared = labeled(page, /^Projekt współdzielony$/iu);
-    if (await visible(shared) !== 1) return missing({ canWrite: false, reason: "SHARED_PROJECT_UNSUPPORTED" });
+    if (await visible(shared) !== 1) return {
+      ...failed("SHARED_PROJECT_UNSUPPORTED", "FundPilot did not expose a shared-project catalogue."), unsupportedSurface: true,
+    };
     const options = (await selectOptions(shared)).filter((o) => numericId(o.value) &&
       normalized(o.label) === normalized(project.name));
     const exact = options.filter((o) => members.length > 1 && o.members &&

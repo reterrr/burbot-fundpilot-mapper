@@ -133,30 +133,49 @@ export class Files {
     this.downloads = new Map();
   }
 
-  async prepare(file) {
+  async prepare(file, { cachedDigest } = {}) {
     const format = file.fileType?.toLowerCase();
     if (!Object.hasOwn(magic, format)) throw unavailable("The exported physical file format is unsupported.");
     const extension = format === "jpeg" ? "jpg" : format;
     const source = file.sourceFields ?? {};
-    if (!this.downloads.has(file.url)) {
-      this.downloads.set(file.url, Promise.resolve().then(() => this.fetchBytes(file.url, this.approvedOrigin)));
+
+    // Keep only artifact descriptors in memory. A single import can contain many large files.
+    const cacheKey = JSON.stringify([file.url, format]);
+    if (!this.downloads.has(cacheKey)) {
+      this.downloads.set(cacheKey, Promise.resolve()
+        .then(() => this.fetchBytes(file.url, this.approvedOrigin))
+        .then((bytes) => this.store(bytes, format, extension)));
     }
-    let bytes;
+    const check = (artifact) => {
+      if ((source.sha256 != null && String(source.sha256).toLowerCase() !== artifact.sha256)
+          || (source.sizeBytes != null && source.sizeBytes !== artifact.bytes)) {
+        throw unavailable("The file does not match the size or SHA-256 declared in the export.");
+      }
+      return artifact;
+    };
     try {
-      bytes = await this.downloads.get(file.url);
+      return check(await this.downloads.get(cacheKey));
     } catch (error) {
-      bytes = await localFile(this.localDirectory, file);
-      if (!bytes) throw error instanceof MigrationError ? error :
+      const bytes = await localFile(this.localDirectory, file);
+      if (bytes) return check(await this.store(bytes, format, extension));
+      const digest = source.sha256 ?? cachedDigest;
+      if (typeof digest === "string" && /^[a-f0-9]{64}$/iu.test(digest)) {
+        const path = join(this.directory, "burbot-" + digest.toLowerCase() + "." + extension);
+        const saved = await readFile(path).catch(() => null);
+        if (saved && sha256(saved) === digest.toLowerCase()) {
+          return { ...check(await this.store(saved, format, extension)), cached: true };
+        }
+      }
+      throw error instanceof MigrationError ? error :
         unavailable("The source file download failed. Supply a matching local file to recover it.");
     }
+  }
+
+  async store(bytes, format, extension) {
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_SIZE || !magic[format](bytes)) {
       throw unavailable("The file bytes do not match the recorded format or size limit.");
     }
     const digest = sha256(bytes);
-    if ((source.sha256 != null && String(source.sha256).toLowerCase() !== digest)
-        || (source.sizeBytes != null && source.sizeBytes !== bytes.length)) {
-      throw unavailable("The file does not match the size or SHA-256 declared in the export.");
-    }
     const name = "burbot-" + digest + "." + extension;
     const path = join(this.directory, name);
     const cached = await readFile(path).catch(() => null);

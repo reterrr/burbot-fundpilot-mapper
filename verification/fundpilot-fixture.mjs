@@ -45,7 +45,8 @@ const choose = (form, label) => form.querySelector('select[name="' + label + '"]
 export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
   const state = {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
-    operatorFailure: false, loseOperatorResponse: false, expire: false,
+    operatorFailure: false, projectFailure: false, loseOperatorResponse: false,
+    loseRoundResponse: false, expire: false,
   };
   let nextId = 700;
   const newId = () => String(++nextId);
@@ -218,6 +219,10 @@ globalThis.readDetails=()=>{
         const round = { ...data, id: newId(), values: {}, files: [], docs: [], variants: [],
           geo: { OBEJMUJE: [], WYKLUCZA: [] } };
         state.rounds.push(round);
+        if (state.loseRoundResponse) {
+          state.loseRoundResponse = false;
+          return res.writeHead(503).end();
+        }
         redirect = work(round.id);
       } else {
         const round = state.rounds.find((r) => r.id === id);
@@ -265,6 +270,7 @@ globalThis.readDetails=()=>{
         field("phone", "Telefon", editing.phone) + '<button>Zapisz operatora</button></form>');
     }
     if (url.pathname === library) {
+      if (state.projectFailure) return send("Service unavailable", 503);
       return send(choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) +
         '<button onclick="this.nextElementSibling.hidden=false">Dodaj projekt operatora</button>' +
         '<form hidden data-write="project">' + choice("operatorId", "Operator finansujący", "", operatorOptions()) +

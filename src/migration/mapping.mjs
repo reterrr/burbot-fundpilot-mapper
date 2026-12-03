@@ -7,6 +7,8 @@ const category = {
   NON_PUBLIC_FINANCE_EMPLOYER: "employer_non_jsfp",
   PUBLIC_FINANCE_EMPLOYER: "employer_jsfp",
   ENTERPRISE: "enterprise",
+  B2C: "individual",
+  NGO: "ngo",
 };
 const contribution = { CASH: "monetary", WAGES: "salary" };
 const requirements = { REQUIRED: "required", CONDITIONAL: "conditional", INFORMATIONAL: "informational" };
@@ -44,17 +46,30 @@ export function valuesDiffer(wanted, actual) {
     if (key === "phone") return String(value).replace(/\D/gu, "") !== String(other ?? "").replace(/\D/gu, "");
     if (key === "email") return normalized(value) !== normalized(other);
     if (typeof value === "boolean") return String(value) !== String(other ?? "");
-    if (typeof value === "number") return !supplied(other) || Number(other) !== value;
+    if (typeof value === "number") return !supplied(other) || decimal(other) !== value;
+    if (["startAt", "endAt"].includes(key)) {
+      return String(value).replace(/(T\d{2}:\d{2}):00$/u, "$1") !==
+        String(other ?? "").replace(/(T\d{2}:\d{2}):00$/u, "$1");
+    }
     return String(value).replace(/\r\n/gu, "\n").trim() !== String(other ?? "").replace(/\r\n/gu, "\n").trim();
   });
 }
 
+function decimal(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && /^\d+(?:\.\d+)?$/u.test(value)) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  }
+  return null;
+}
+
 function fixedRate(rates) {
   const { exact, min, max } = rates;
-  const rate = supplied(exact) ? Number(exact) : (supplied(min) && supplied(max) && Number(min) === Number(max)
-    ? Number(min) : null);
+  const rate = supplied(exact) ? decimal(exact) : (supplied(min) && supplied(max) && decimal(min) === decimal(max)
+    ? decimal(min) : null);
   if (rate === null || !Number.isFinite(rate) || rate < 0 || rate > 100) return null;
-  return Object.values(rates).every((value) => !supplied(value) || Number(value) === rate) ? rate : null;
+  return Object.values(rates).every((value) => !supplied(value) || decimal(value) === rate) ? rate : null;
 }
 
 export function mapOperation(operation, sourceOperations) {
@@ -83,6 +98,11 @@ export function mapOperation(operation, sourceOperations) {
       if (websites.size > 1 || (p.website && !fields.website)) retain("website", "Choose one valid website for the operator.");
       if (!oneContact("EMAIL")) retain("contacts.EMAIL", "Choose one primary email for the single target field.");
       if (!oneContact("PHONE")) retain("contacts.PHONE", "Choose one primary phone for the single target field.");
+      for (const contact of p.contacts) {
+        if (!["EMAIL", "PHONE"].includes(contact.kind) || !contact.value) {
+          retain("contacts", "A contact type or value cannot be represented by the operator form.");
+        }
+      }
       for (const source of p.sources) unmapped(source.sourceFields, ["name", "website", "phone", "telefon", "email"]);
       if (p.originalSource.url) retain("source_url");
       break;
@@ -149,7 +169,12 @@ export function mapOperation(operation, sourceOperations) {
         reject("CONTRIBUTION_UNSUPPORTED", "own_contribution_form", "The contribution form has no verified target option.");
       }
       fields = { applicant, companySize, service: p.serviceCategory?.label, rate, contribution: form,
-        companyCap: p.capsPln.perCompany, personCap: p.capsPln.perPerson, notes: p.notes };
+        companyCap: decimal(p.capsPln.perCompany), personCap: decimal(p.capsPln.perPerson), notes: p.notes };
+      for (const [field, value] of [["companyCap", p.capsPln.perCompany], ["personCap", p.capsPln.perPerson]]) {
+        if (supplied(value) && (fields[field] === null || fields[field] < 0)) {
+          reject("INVALID_MONETARY_LIMIT", field, "The recorded cap must be a nonnegative amount in PLN.");
+        }
+      }
       unmapped(p.sourceFields, ["id", "objectId", "importKey", "variant_no", "company_size", "service_category_id",
         "applicant_category", "refund_percent", "refund_percent_min", "refund_percent_avg", "refund_percent_max",
         "refund_percent_base", "refund_percent_standard", "own_contribution_form", "max_amount_pln",

@@ -40,6 +40,14 @@ const documentFields = {
   sourceFile: "source-file", description: "source-description",
 };
 const groupName = /^Wariant \d+$/u;
+const applicantLabels = {
+  individual: ["osoba fizyczna", "osoby fizyczne"],
+  ngo: ["organizacja pozarządowa", "organizacje pozarządowe"],
+};
+function applicantKey(option) {
+  return Object.entries(applicantLabels).find(([, labels]) => labels.includes(normalized(option.label)))?.[0]
+    ?? option.value;
+}
 const geographyLabel = { OBEJMUJE: "Obszar kwalifikowalności", WYKLUCZA: "Wykluczone obszary" };
 
 function docsControls(round, index) {
@@ -140,6 +148,11 @@ async function variants(scope) {
     if (supplied(values.service)) {
       const match = (await selectOptions(variantControls.service(group))).find((o) => o.value === values.service);
       if (match) values.service = match.label;
+    }
+    if (supplied(values.applicant)) {
+      const match = (await selectOptions(variantControls.applicant(group)))
+        .find((o) => o.value === values.applicant);
+      if (match) values.applicant = applicantKey(match);
     }
     result.push(values);
   }
@@ -318,7 +331,12 @@ async function configureVariant(page, payload) {
     }
     service = options[0].value;
   }
-  await populate(group, variantControls, { ...payload, service });
+  const applicants = (await selectOptions(variantControls.applicant(group))).filter((option) =>
+    !option.disabled && applicantKey(option) === payload.applicant);
+  if (applicants.length !== 1) {
+    throw new MigrationError("APPLICANT_CATEGORY_UNSUPPORTED", "FundPilot has no unique option for the source applicant category.");
+  }
+  await populate(group, variantControls, { ...payload, service, applicant: applicants[0].value });
 }
 
 async function addGeography(page, fields) {

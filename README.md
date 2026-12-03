@@ -92,7 +92,8 @@ and run with `--local-files /input/files`. The mapper matches a unique filename
 or a matching exported label with the file extension. It validates file format,
 size and any recorded file checksum. Uploads use a SHA-256 filename, which lets
 later lookups confirm the same verified upload within a target scope. Reports
-retain the original filename and labels.
+retain the original filename and labels. Subsequent runs report cache reuse
+when the same source identity and metadata match an intact local checksum.
 
 When the Burbot file service is already running on your machine, you can
 explicitly map the recorded loopback file URL to a reachable service with the following command.

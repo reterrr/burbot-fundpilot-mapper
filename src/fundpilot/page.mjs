@@ -82,6 +82,10 @@ export async function populate(scope, controls, fields) {
     if (await field.count() !== 1) {
       throw new MigrationError("FIELD_UNAVAILABLE", "The required FundPilot form control is unavailable: " + key + ".");
     }
+    if (await field.inputValue() === String(value)) continue;
+    if (await field.isDisabled()) {
+      throw new MigrationError("FIELD_UNAVAILABLE", "The required FundPilot form control is read-only: " + key + ".");
+    }
     const tag = await field.evaluate((element) => element.tagName);
     if (tag === "SELECT") {
       const options = await selectOptions(field);
