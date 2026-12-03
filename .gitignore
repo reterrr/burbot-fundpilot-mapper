@@ -5,6 +5,7 @@ migration-data/
 node_modules/
 .env
 .env.*
+!.env.example
 migration-output/
 downloads/
 source-documents/

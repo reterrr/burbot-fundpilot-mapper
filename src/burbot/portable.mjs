@@ -2,9 +2,10 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { normalizeWorkspace } from "./normalizer.mjs";
+import { MigrationError, diagnostic } from "../migration/support.mjs";
 
 const MAX_INPUT_BYTES = 128 * 1024 * 1024;
-const rootFields = ["version", "offset_unit", "sources", "objects"];
+const rootFields = ["version", "offset_unit", "sources", "objects", "workspace"];
 const lists = {
   operators: "operatorAssignments", contacts: "operatorContacts",
   geography: "geographies", services: "serviceCategories", financing: "financingRules",
@@ -25,7 +26,7 @@ const known = (obj, key) => Object.hasOwn(obj, key) ? obj[key] : undefined;
 const scoped = (owner, key) => JSON.stringify([owner, key]);
 
 export function isPortableV1(value) {
-  return isRecord(value) && value.version === 1 && value.offset_unit === "unicode_codepoint"
+  return isRecord(value) && value.format === undefined && value.version === 1 && value.offset_unit === "unicode_codepoint"
     && Array.isArray(value.sources) && Array.isArray(value.objects);
 }
 
@@ -44,8 +45,11 @@ async function parseFile(path) {
 export async function readPortableInput(path, directory) {
   if (path) {
     const result = await parseFile(path);
+    if (result.document?.format === "burbot-ai-import") {
+      throw new MigrationError("AI_IMPORT_REVIEW_REQUIRED", "Review and approve AI Import v1 in Burbot, then export the selection as Portable v1 JSON.");
+    }
     if (!isPortableV1(result.document)) {
-      throw new Error("Expected Burbot Portable JSON v1 with offset_unit unicode_codepoint.");
+      throw new MigrationError("UNSUPPORTED_INPUT", "Expected Burbot Portable JSON v1 with offset_unit unicode_codepoint.");
     }
     return { ...result, path };
   }
@@ -75,22 +79,91 @@ function downloadName(row, source) {
   if (keyOf(source?.filename)) return source.filename;
   try {
     const name = decodeURIComponent(basename(new URL(source.url).pathname));
-    if (/\.[a-z0-9]{2,6}$/iu.test(name)) return name;
+    if (name && name !== "." && name !== "..") return name;
   } catch {
     // Metadata can declare the filename when the download endpoint has no suffix.
   }
-  return keyOf(row.metadata?.display_name);
+  return keyOf(row.metadata?.display_name) ?? keyOf(source?.key);
 }
 
-export function normalizePortable(document, { fingerprint = null, file = null } = {}) {
+function missingParents(objects, known, attempted) {
+  const refs = new Map();
+  for (const object of objects) {
+    const owner = keyOf(object?.key);
+    if (!owner || !isRecord(object.data)) continue;
+    const consider = (value, type) => {
+      const key = isRecord(value) && Object.keys(value).length === 1 ? keyOf(value.$ref) : null;
+      if (!key || known.has(key)) return;
+      const id = scoped(owner, scoped(type, key));
+      if (!attempted.has(id)) refs.set(id, { owner, key, type });
+    };
+    if (object.type === "recruitment") consider(object.data.project_id, "project");
+    if (["recruitment", "project"].includes(object.type)) {
+      consider(object.data.operator_id, "operator");
+      for (const row of Array.isArray(object.operators) ? object.operators : []) consider(row?.operator, "operator");
+      for (const row of Array.isArray(object.geography) ? object.geography : []) consider(row?.operator, "operator");
+    }
+  }
+  for (const id of refs.keys()) attempted.add(id);
+  return [...refs.values()];
+}
+
+export async function resolvePortableDependencies(document, burbot) {
+  const { workspace } = document;
+  const recovered = [], issues = [];
+  const attempted = new Set();
+  const known = indexRows(document.objects);
+  let frontier = document.objects;
+  while (frontier.length) {
+    const missing = missingParents(frontier, known, attempted);
+    frontier = [];
+    const addIssue = (ref, problem) => issues.push({ collection: "objects", sourceObjectId: ref.owner,
+      targetId: ref.key, targetType: ref.type, ...problem });
+    if (!missing.length) break;
+    if (!Number.isSafeInteger(workspace?.revision) || workspace.revision < 0 || !/^[a-f0-9]{64}$/u.test(workspace.fingerprint)) {
+      for (const ref of missing) addIssue(ref, { code: "BURBOT_WORKSPACE_UNCONFIRMED",
+        message: "Export the selection together with its referenced parents. This file has no verifiable Burbot workspace receipt." });
+      break;
+    }
+    for (let offset = 0; offset < missing.length; offset += 64) {
+      const batch = missing.slice(offset, offset + 64);
+      try {
+        const { objects, problems } = await burbot.dependencies(workspace, batch);
+        const found = indexRows(objects);
+        for (const ref of batch) {
+          const problem = problems.find((item) => item?.owner === ref.owner && item.key === ref.key && item.type === ref.type);
+          const row = found.get(ref.key);
+          if (problem || !isRecord(row?.data) || row.type !== ref.type ||
+              Object.keys(row).some((key) => !["key", "type", "data", "operators", "contacts", "services"].includes(key))) {
+            addIssue(ref, { code: problem?.code ?? "BURBOT_DEPENDENCY_NOT_FOUND",
+              message: problem?.message ?? "Burbot could not confirm the requested parent identity." });
+            continue;
+          }
+          if (known.has(ref.key)) continue;
+          known.set(ref.key, row);
+          recovered.push(row);
+          frontier.push(row);
+        }
+      } catch (error) {
+        const problem = diagnostic(error, "The local Burbot dependency lookup failed.");
+        for (const ref of missing.slice(offset)) addIssue(ref, problem);
+        return { recovered, issues };
+      }
+    }
+  }
+  return { recovered, issues };
+}
+
+export function normalizePortable(document, { fingerprint = null, file = null, recovered = [], issues: dependencyIssues = [] } = {}) {
   if (!isPortableV1(document)) throw new Error("Invalid Burbot Portable JSON v1.");
-  const objects = indexRows(document.objects);
+  const inputObjects = [...document.objects, ...recovered];
+  const objects = indexRows(inputObjects);
   const sources = indexRows(document.sources);
   const services = new Map([...objects].map(([key, object]) =>
     [key, indexRows(Array.isArray(object?.services) ? object.services : [])]));
   const state = { objects: [], ...Object.fromEntries(Object.values(lists).map((collection) =>
     [collection, []])) };
-  const issues = [];
+  const issues = [...dependencyIssues];
   const retainedFields = [];
 
   function retained(record, fields, ctx) {
@@ -183,7 +256,7 @@ export function normalizePortable(document, { fingerprint = null, file = null } 
       "INVALID_SOURCE_IDENTITY", "A source key is missing or occurs more than once.");
   }
 
-  for (const object of document.objects) {
+  for (const object of inputObjects) {
     const owner = keyOf(object?.key);
     const ctx = { collection: "objects", sourceObjectId: owner };
     if (!owner || !isRecord(object.data)) {
@@ -245,10 +318,11 @@ export function normalizePortable(document, { fingerprint = null, file = null } 
     });
 
     // A native row can describe one upload and its logical requirement.
-    const nativeFiles = new Map();
+    const legacyOriginals = new Set((Array.isArray(object.documents) ? object.documents : [])
+      .map((row) => keyOf(row?.original_file)).filter(Boolean));
     rows(object, "files", (row, ctx, identity) => {
       retained(row, [...nested, "source", "source_page", "without_template", "metadata", "name",
-        "source_files"], ctx);
+        "source_files", "attachment_only"], ctx);
       evidence(row, ctx);
       const metadata = isRecord(row.metadata) ? row.metadata : {};
       if (row.metadata != null && !isRecord(row.metadata)) {
@@ -257,13 +331,18 @@ export function normalizePortable(document, { fingerprint = null, file = null } 
       if (row.without_template != null && typeof row.without_template !== "boolean") {
         block(ctx, "INVALID_FILE_MODE", "without_template must be a boolean.");
       }
+      if (row.attachment_only != null && typeof row.attachment_only !== "boolean" ||
+          row.attachment_only === true && (row.without_template === true || row.source_files != null)) {
+        block(ctx, "INVALID_FILE_MODE", "attachment_only requires a physical row without requirement links.");
+      }
       const logicalOnly = row.without_template === true;
       if (logicalOnly && row.source != null) {
         block(ctx, "DOCUMENT_TEMPLATE_CONTRADICTION", "A no-template requirement must omit the physical source.");
       }
       const source = logicalOnly ? undefined : sourceRef(row.source, ctx, "source");
       const sourcePage = row.source_page == null ? undefined : sourceRef(row.source_page, ctx, "source_page");
-      const describesRequirement = logicalOnly || documentFields.some((field) => metadata[field] != null);
+      const describesRequirement = logicalOnly || row.attachment_only !== true && !legacyOriginals.has(identity.importKey) &&
+        (row.source_files != null || documentFields.some((field) => metadata[field] != null));
       if (describesRequirement) {
         const documentCtx = { ...ctx, collection: "documentRequirements" };
         if (logicalOnly) {
@@ -274,17 +353,17 @@ export function normalizePortable(document, { fingerprint = null, file = null } 
         state.documentRequirements.push({
           ...metadata, ...identity, label: metadata.display_name ?? row.name,
           purpose: metadata.intended_use,
+          physical_purpose: metadata.purpose,
           requirement: known(requirements, metadata.client_requirement) ?? metadata.client_requirement,
           signature_requirement: known(signatures, metadata.signature_requirement) ?? metadata.signature_requirement,
           fulfillment_mode: logicalOnly ? "WITHOUT_OPERATOR_TEMPLATE" : "OPERATOR_TEMPLATE",
           original_file_source_id: logicalOnly ? null : identity.id,
           source_file_source_ids: fileRefs(row.source_files, owner, documentCtx),
-          source_url: metadata.source_url ?? sourcePage?.url,
+          source_url: metadata.source_url,
           portableMetadata: metadata,
         });
       }
       if (logicalOnly) return null;
-      nativeFiles.set(identity.importKey, { id: identity.id, describesRequirement });
       return {
         ...metadata, ...identity, url: source?.url, name: downloadName(row, source),
         fileType: source?.type, sourcePageUrl: sourcePage?.url, sourceKey: source?.key,
@@ -303,14 +382,8 @@ export function normalizePortable(document, { fingerprint = null, file = null } 
       retained(row, [...nested, "data", "document_type_key", "original_file", "source_files"], ctx);
       evidence(row, ctx);
       if (!isRecord(row.data)) block(ctx, "INVALID_SOURCE_ROW", "A requirement needs a data object.");
-      const original = row.original_file ? scoped(owner, row.original_file) : null;
-      if (nativeFiles.get(row.original_file)?.describesRequirement) {
-        const physical = { collection: "documentRequirements", sourceObjectId: owner, sourceRowKey: original };
-        for (const conflict of [ctx, physical]) {
-          block(conflict, "DUPLICATE_DOCUMENT_REPRESENTATION",
-            "The same requirement appears in the unified file row and the legacy documents list.");
-        }
-      }
+      const original = keyOf(row.original_file) ? scoped(owner, row.original_file) : null;
+      if (row.original_file != null && !original) block(ctx, "INVALID_DOCUMENT_FILE_REFERENCES", "The original file must reference a Portable file row key.");
       return { ...row.data, ...identity, document_type_key: row.document_type_key,
         original_file_source_id: original, source_file_source_ids: fileRefs(row.source_files, owner, ctx) };
     });
@@ -318,6 +391,7 @@ export function normalizePortable(document, { fingerprint = null, file = null } 
 
   const model = normalizeWorkspace(state, {
     format: "portable", version: 1, file: file ? basename(file) : null, fingerprint,
+    ...(recovered.length && { recoveredDependencies: recovered.map(({ key, type }) => ({ key, type })) }),
   }, issues);
-  return { ...model, provenance: document, retainedFields };
+  return { ...model, provenance: document, recoveredDependencies: recovered, retainedFields };
 }

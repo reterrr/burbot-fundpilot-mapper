@@ -1,185 +1,205 @@
-import { lookup } from "node:dns/promises";
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
-import { BlockList, isIP } from "node:net";
-import { basename, extname, join, relative, sep } from "node:path";
-import { MigrationError, normalized, sha256, webUrl, writePrivate } from "./support.mjs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, createWriteStream } from "node:fs";
+import { mkdir, open, readdir, rename, rm } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { Readable, Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { BurbotApi } from "../burbot/mapper-api.mjs";
+import { checkMediaType, fileFormat, verifyFormat } from "./file-formats.mjs";
+import { downloadHttp, retryDownload } from "./http-files.mjs";
+import { MigrationError, diagnostic, normalized } from "./support.mjs";
 
-const MAX_SIZE = 25 * 1024 * 1024;
-const redirects = new Set([301, 302, 303, 307, 308]);
-const denied = new BlockList();
-for (const [network, length] of [
-  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8],
-  ["169.254.0.0", 16], ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.168.0.0", 16],
-  ["198.18.0.0", 15], ["224.0.0.0", 3],
-]) denied.addSubnet(network, length);
-for (const [network, length] of [
-  ["::", 96], ["::ffff:0:0", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48],
-  ["100::", 64], ["2001::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
-]) denied.addSubnet(network, length, "ipv6");
+export const MiB = 1024 * 1024;
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const digestPattern = /^[a-f0-9]{64}$/iu;
+const normalizeDigest = (value) => typeof value === "string" && digestPattern.test(value) ? value.toLowerCase() : undefined;
+const tooLarge = (limit) => new MigrationError("FILE_DOWNLOAD_LIMIT", "The file exceeds the configured " + (limit / MiB) + " MiB download limit.");
 
-const magic = {
-  pdf: (bytes) => bytes.subarray(0, 5).equals(Buffer.from("%PDF-")),
-  doc: (bytes) => bytes.subarray(0, 8).equals(Buffer.from("d0cf11e0a1b11ae1", "hex")),
-  zip: (bytes) => bytes.subarray(0, 4).equals(Buffer.from("504b0304", "hex")),
-  png: (bytes) => bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")),
-  jpg: (bytes) => bytes.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex")),
-  rar: (bytes) => bytes.subarray(0, 6).equals(Buffer.from("526172211a07", "hex")),
-  "7z": (bytes) => bytes.subarray(0, 6).equals(Buffer.from("377abcaf271c", "hex")),
-  tar: (bytes) => bytes.subarray(257, 262).toString() === "ustar",
-  gz: (bytes) => bytes.subarray(0, 2).equals(Buffer.from("1f8b", "hex")),
-};
-magic.jpeg = magic.jpg;
-magic.tgz = magic.gz;
-magic.docx = (bytes) => magic.zip(bytes) && bytes.includes(Buffer.from("word/document.xml"));
-magic.xlsx = (bytes) => magic.zip(bytes) && bytes.includes(Buffer.from("xl/workbook.xml"));
-
-const unavailable = (message) => new MigrationError("UNAVAILABLE", message);
-
-function publishedFile(url) {
-  return ["127.0.0.1", "localhost", "[::1]", "[::ffff:7f00:1]"].includes(url.hostname)
-    && url.port === "8765" && url.pathname.startsWith("/files/");
+function expectedFile(file) {
+  const { sha256, sizeBytes } = file.sourceFields ?? {};
+  const digest = normalizeDigest(sha256);
+  if (sha256 != null && !digest || sizeBytes != null && (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0)) {
+    throw new MigrationError("INVALID_FILE_METADATA", "The export declares an invalid SHA-256 or file byte length.");
+  }
+  return { digest, length: sizeBytes ?? undefined };
 }
 
-async function addresses(url, approved) {
-  const host = url.hostname.replace(/^\[|\]$/gu, "");
-  const entries = isIP(host) ? [{ address: host, family: isIP(host) }] : await lookup(host, { all: true });
-  if (!entries.length || (!approved && entries.some(({ address, family }) =>
-    denied.check(address, family === 4 ? "ipv4" : "ipv6")))) {
-    throw unavailable("The file URL resolves to a private or reserved address. Use the local file directory or configure the original file service.");
+async function measure(stream, destination, expected, limit, signal) {
+  if (expected.length > limit) throw tooLarge(limit);
+  const hash = createHash("sha256");
+  const prefix = Buffer.alloc(512);
+  let bytes = 0;
+  let prefixSize = 0;
+  const meter = new Transform({
+    transform(chunk, _encoding, callback) {
+      bytes += chunk.length;
+      if (bytes > limit) return callback(tooLarge(limit));
+      if (bytes > expected.length) return callback(new MigrationError("FILE_SIZE_MISMATCH", "The file is larger than its declared byte length."));
+      hash.update(chunk);
+      prefixSize += chunk.copy(prefix, prefixSize, 0, prefix.length - prefixSize);
+      callback(null, chunk);
+    },
+  });
+  const sink = destination ?? new Writable({ write(_chunk, _encoding, callback) { callback(); } });
+  await pipeline(stream, meter, sink, { signal });
+  if (!bytes || expected.length != null && expected.length !== bytes) {
+    throw new MigrationError("FILE_SIZE_MISMATCH", "The file is empty or does not match its declared byte length.");
   }
-  return entries;
+  const sha256 = hash.digest("hex");
+  if (expected.digest && expected.digest !== sha256) {
+    throw new MigrationError("FILE_SHA256_MISMATCH", "The file does not match the declared SHA-256.");
+  }
+  return { bytes, sha256, prefix: prefix.subarray(0, prefixSize) };
 }
 
-export async function downloadHttp(input, approvedOrigin) {
-  let url = webUrl(input);
-  if (!url) throw unavailable("The source does not have a usable HTTP(S) download URL.");
-  if (publishedFile(url)) {
-    if (!approvedOrigin) throw unavailable("The Burbot loopback file service is unavailable inside Docker. Supply the original file locally or set --file-origin.");
-    url = new URL(url.pathname + url.search, approvedOrigin);
+function withResponseMetadata(expected, length, digest) {
+  if (length != null && (!/^\d+$/u.test(length) || !Number.isSafeInteger(Number(length)) ||
+      expected.length != null && expected.length !== Number(length))) {
+    throw new MigrationError("FILE_SIZE_MISMATCH", "The file server and the export disagree on the byte length.");
   }
-  const signal = AbortSignal.timeout(30_000);
-  for (let hop = 0; hop <= 5; hop++) {
-    const targets = await addresses(url, url.origin === approvedOrigin);
-    const response = await new Promise((resolve, reject) => {
-      const http = url.protocol === "https:" ? httpsRequest : httpRequest;
-      const request = http(url, {
-        signal,
-        headers: { Accept: "*/*", "Accept-Encoding": "identity" },
-        lookup: (_host, options, done) => {
-          if (options.all) done(null, targets);
-          else done(null, targets[0].address, targets[0].family);
-        },
-      }, resolve);
-      request.on("error", reject);
-      request.end();
-    });
-    if (redirects.has(response.statusCode)) {
-      response.destroy();
-      url = response.headers.location ? webUrl(new URL(response.headers.location, url)) : null;
-      if (!url) throw unavailable("The file download redirected to an invalid location.");
-      continue;
-    }
-    if (response.statusCode !== 200 || /(?:html|json)/iu.test(response.headers["content-type"] ?? "")) {
-      response.destroy();
-      throw unavailable("The file server did not return a document.");
-    }
-    const declaredSize = response.headers["content-length"];
-    if (declaredSize && Number(declaredSize) > MAX_SIZE) {
-      response.destroy();
-      throw unavailable("The file exceeds the 25 MiB migration limit.");
-    }
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of response) {
-      size += chunk.length;
-      if (size > MAX_SIZE) throw unavailable("The file exceeds the 25 MiB migration limit.");
-      chunks.push(chunk);
-    }
-    if (!size || !response.complete || (declaredSize && size !== Number(declaredSize))) {
-      throw unavailable("The file server returned an empty or incomplete download.");
-    }
-    return Buffer.concat(chunks, size);
+  if (digest != null && (!normalizeDigest(digest) || expected.digest && expected.digest !== normalizeDigest(digest))) {
+    throw new MigrationError("FILE_SHA256_MISMATCH", "The file server and the export disagree on the SHA-256.");
   }
-  throw unavailable("The file server redirected too many times.");
+  return { length: length == null ? expected.length : Number(length), digest: normalizeDigest(digest) ?? expected.digest };
 }
 
-async function localFile(directory, file) {
-  if (!directory) return null;
-  const extension = file.fileType?.toLowerCase();
-  const names = [file.name, file.displayName].filter(Boolean).flatMap((name) =>
-    [basename(name), ...(extname(name) || !extension ? [] : [basename(name) + "." + extension])]);
-  const list = await readdir(directory, { withFileTypes: true })
-    .catch(() => { throw unavailable("The configured local file directory could not be read."); });
-  const targets = new Set(names.map(normalized));
-  const matches = list.filter((entry) => entry.isFile() && targets.has(normalized(entry.name)));
-  if (matches.length > 1) throw unavailable("Several local files match. Keep only the intended document in the recovery directory.");
-  if (!matches.length) return null;
-  const path = await realpath(join(directory, matches[0].name));
-  const link = relative(await realpath(directory), path);
-  if (!link || link === ".." || link.startsWith(".." + sep)) throw unavailable("Local recovery file is outside the configured directory.");
-  if ((await stat(path)).size > MAX_SIZE) throw unavailable("The local file exceeds the 25 MiB migration limit.");
-  return readFile(path);
+async function regularFile(path, limit) {
+  const handle = await open(path, readFlags);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new MigrationError("FILE_NOT_REGULAR", "The cache or recovery path is not a regular file.");
+    if (stat.size > limit) throw tooLarge(limit);
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
 }
 
 export class Files {
-  constructor({ directory, localDirectory, fileOrigin, fetchBytes = downloadHttp }) {
+  constructor({ directory, localDirectory, burbot = new BurbotApi(), maxBytes = 100 * MiB,
+    timeoutMs = 30_000, openRemote = downloadHttp }) {
     this.directory = directory;
     this.localDirectory = localDirectory;
-    this.fetchBytes = fetchBytes;
-    this.approvedOrigin = fileOrigin ? webUrl(fileOrigin)?.origin : undefined;
-    if (fileOrigin && !this.approvedOrigin) throw new MigrationError("INVALID_FILE_ORIGIN", "Set --file-origin to a reachable HTTP(S) origin.");
+    this.burbot = burbot;
+    this.maxBytes = maxBytes;
+    this.timeoutMs = timeoutMs;
+    this.openRemote = openRemote;
     this.downloads = new Map();
+    this.cacheChecks = new Map();
   }
 
   async prepare(file, { cachedDigest } = {}) {
-    const format = file.fileType?.toLowerCase();
-    if (!Object.hasOwn(magic, format)) throw unavailable("The exported physical file format is unsupported.");
-    const extension = format === "jpeg" ? "jpg" : format;
-    const source = file.sourceFields ?? {};
-
-    // Keep only artifact descriptors in memory. A single import can contain many large files.
-    const cacheKey = JSON.stringify([file.url, format]);
-    if (!this.downloads.has(cacheKey)) {
-      this.downloads.set(cacheKey, Promise.resolve()
-        .then(() => this.fetchBytes(file.url, this.approvedOrigin))
-        .then((bytes) => this.store(bytes, format, extension)));
+    const format = fileFormat(file.fileType);
+    checkMediaType(format);
+    const expected = expectedFile(file);
+    if (expected.length > this.maxBytes) throw tooLarge(this.maxBytes);
+    const id = this.burbot.localFileId(file.url);
+    // A verified upload UUID is immutable. A public URL without a source digest
+    // must be checked again because it can serve a new revision at any time.
+    const digest = expected.digest ?? (id ? normalizeDigest(cachedDigest) : undefined);
+    if (digest) {
+      const key = JSON.stringify([digest, format, expected.length]);
+      if (!this.cacheChecks.has(key)) this.cacheChecks.set(key, this.cached(format, { ...expected, digest }));
+      const artifact = await this.cacheChecks.get(key);
+      if (artifact) return artifact;
     }
-    const check = (artifact) => {
-      if ((source.sha256 != null && String(source.sha256).toLowerCase() !== artifact.sha256)
-          || (source.sizeBytes != null && source.sizeBytes !== artifact.bytes)) {
-        throw unavailable("The file does not match the size or SHA-256 declared in the export.");
-      }
-      return artifact;
-    };
-    try {
-      return check(await this.downloads.get(cacheKey));
-    } catch (error) {
-      const bytes = await localFile(this.localDirectory, file);
-      if (bytes) return check(await this.store(bytes, format, extension));
-      const digest = source.sha256 ?? cachedDigest;
-      if (typeof digest === "string" && /^[a-f0-9]{64}$/iu.test(digest)) {
-        const path = join(this.directory, "burbot-" + digest.toLowerCase() + "." + extension);
-        const saved = await readFile(path).catch(() => null);
-        if (saved && sha256(saved) === digest.toLowerCase()) {
-          return { ...check(await this.store(saved, format, extension)), cached: true };
+    const key = JSON.stringify([id ?? file.url, format, digest, expected.length]);
+    if (!this.downloads.has(key)) {
+      this.downloads.set(key, retryDownload(async (signal) => {
+        if (id) {
+          const response = await this.burbot.file(id, signal);
+          try {
+            checkMediaType(format, response.headers.get("content-type"));
+            const type = response.headers.get("x-burbot-file-type");
+            if (fileFormat(type) !== format) throw new MigrationError("FILE_FORMAT_MISMATCH", "The Burbot file type differs from the export.");
+            const metadata = withResponseMetadata({ ...expected, digest }, response.headers.get("content-length"),
+              response.headers.get("x-burbot-sha256"));
+            return await this.store(Readable.fromWeb(response.body), format, metadata, "BURBOT_SQLITE", signal);
+          } finally {
+            if (!response.body?.locked) await response.body?.cancel().catch(() => {});
+          }
         }
+        const response = await this.openRemote(file.url, { signal });
+        try {
+          checkMediaType(format, response.headers["content-type"]);
+          const metadata = withResponseMetadata(expected, response.headers["content-length"]);
+          return await this.store(response, format, metadata, "REMOTE_URL", signal);
+        } finally {
+          response.destroy();
+        }
+      }, this.timeoutMs));
+    }
+    try {
+      return await this.downloads.get(key);
+    } catch (downloadError) {
+      try {
+        const fallback = await this.recover(file, format, { ...expected, digest: expected.digest ?? normalizeDigest(cachedDigest) });
+        if (fallback) return fallback;
+      } catch (localError) {
+        const detail = diagnostic(localError, "The configured local recovery file could not be read.");
+        throw new MigrationError(downloadError.code, downloadError.message + " " + detail.message);
       }
-      throw error instanceof MigrationError ? error :
-        unavailable("The source file download failed. Supply a matching local file to recover it.");
+      throw downloadError;
     }
   }
 
-  async store(bytes, format, extension) {
-    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_SIZE || !magic[format](bytes)) {
-      throw unavailable("The file bytes do not match the recorded format or size limit.");
+  artifact(format, inspected, via) {
+    const name = "burbot-" + inspected.sha256 + "." + format;
+    return { name, path: join(this.directory, name), sha256: inspected.sha256, bytes: inspected.bytes, via };
+  }
+
+  async cached(format, expected) {
+    const { path } = this.artifact(format, { sha256: expected.digest }, "CACHE");
+    let handle;
+    try {
+      handle = await regularFile(path, this.maxBytes);
+      const signal = AbortSignal.timeout(this.timeoutMs);
+      const inspected = await measure(handle.createReadStream({ autoClose: false }), null, expected, this.maxBytes, signal);
+      await verifyFormat(format, inspected, handle);
+      return { ...this.artifact(format, inspected, "CACHE"), cached: true };
+    } catch {
+      return null;
+    } finally {
+      await handle?.close();
     }
-    const digest = sha256(bytes);
-    const name = "burbot-" + digest + "." + extension;
-    const path = join(this.directory, name);
-    const cached = await readFile(path).catch(() => null);
-    if (!cached || sha256(cached) !== digest) await writePrivate(path, bytes);
-    return { name, path, sha256: digest, bytes: bytes.length };
+  }
+
+  async store(stream, format, expected, via, signal) {
+    try {
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      const temporary = join(this.directory, ".burbot-" + randomUUID() + ".part");
+      try {
+        if (expected.length > this.maxBytes) throw tooLarge(this.maxBytes);
+        const inspected = await measure(stream, createWriteStream(temporary, { flags: "wx", mode: 0o600 }),
+          expected, this.maxBytes, signal);
+        const handle = await open(temporary, readFlags);
+        try { await verifyFormat(format, inspected, handle); }
+        finally { await handle.close(); }
+        const artifact = this.artifact(format, inspected, via);
+        await rename(temporary, artifact.path);
+        return artifact;
+      } finally {
+        await rm(temporary, { force: true });
+      }
+    } finally {
+      stream.destroy();
+    }
+  }
+
+  async recover(file, format, expected) {
+    if (!this.localDirectory) return null;
+    const name = basename(file.name ?? "");
+    this.localIndex ??= readdir(this.localDirectory, { withFileTypes: true });
+    const matches = (await this.localIndex).filter((entry) => entry.isFile() && normalized(entry.name) === normalized(name));
+    if (!matches.length) return null;
+    if (matches.length > 1) throw new MigrationError("LOCAL_FILE_AMBIGUOUS", "Several recovery files have the original filename.");
+    if (!expected.digest) throw new MigrationError("LOCAL_DIGEST_REQUIRED", "A filename match alone cannot verify the local original. Supply its exported SHA-256 or restore the original URL.");
+    const handle = await regularFile(join(this.localDirectory, matches[0].name), this.maxBytes);
+    try {
+      return await this.store(handle.createReadStream({ autoClose: false }), format, expected, "LOCAL_RECOVERY", AbortSignal.timeout(this.timeoutMs));
+    } finally {
+      await handle.close();
+    }
   }
 }

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 import { diagnostic, MigrationError, webUrl } from "../migration/support.mjs";
 import { findExistingOperator, findExistingOperatorProject, findExistingRecruitment, findExistingSharedProject,
-  operatorControls, operatorPattern, roundControls, roundPattern } from "./identities.mjs";
+  identityLists, operatorControls, operatorPattern, roundControls, roundPattern } from "./identities.mjs";
 import { inspectDetail, linkRoundProject, writeDetail } from "./details.mjs";
 import { PATH, button, labeled, navigate, populate, settled, targetUrl, textControl } from "./page.mjs";
 
@@ -62,6 +62,22 @@ export class FundPilot {
     this.origin = origin;
     this.readOnly = readOnly;
     this.submitting = false;
+    this.discovery = new Map();
+  }
+
+  beginWrites() {
+    this.discovery = null;
+  }
+
+  identityOptions(list, read) {
+    const snapshot = (kind, pointer) => {
+      const load = () => pointer ? identityLists[kind](this.page, pointer, this.origin) : identityLists[kind](this.page, this.origin);
+      if (!this.discovery) return load();
+      const key = JSON.stringify([kind, pointer?.id]);
+      if (!this.discovery.has(key)) this.discovery.set(key, load());
+      return this.discovery.get(key);
+    };
+    return { list: () => snapshot(list), read: (pointer) => snapshot(read, pointer) };
   }
 
   async enableRequestGuard() {
@@ -113,11 +129,13 @@ export class FundPilot {
     try {
       if (operation.entityType === "OPERATOR") {
         const { nip } = operation.payload;
-        return findExistingOperator(page, { ...payload, ...(nip && { nip }) }, { origin, mapped });
+        return findExistingOperator(page, { ...payload, ...(nip && { nip }) }, { origin, mapped,
+          ...this.identityOptions("listOperators", "readOperator") });
       }
       if (operation.entityType === "OPERATOR_PROJECT") {
         return findExistingOperatorProject(page, { ...payload, code: operation.payload.code },
-          context.operator?.id, { origin, mapped, operator: context.operator });
+          context.operator?.id, { origin, mapped, operator: context.operator,
+            ...this.identityOptions("libraryEntries", "readProjectOwnership") });
       }
       if (operation.entityType === "SHARED_PROJECT_RELATIONSHIP") {
         return findExistingSharedProject(page, payload, { origin, members: context.parents.map((p) => p.target.id) });
@@ -125,6 +143,7 @@ export class FundPilot {
       if (operation.entityType === "RECRUITMENT") {
         return findExistingRecruitment(page, payload, context.operator?.id, {
           origin, mapped, pending: Boolean(entry?.pending), project: context.project,
+          ...this.identityOptions("listRecruitments", "readRound"),
         });
       }
       return await inspectDetail(page, request, entry, origin);

@@ -79,6 +79,9 @@ export function mapOperation(operation, sourceOperations) {
   const retain = (field, message = "The recorded FundPilot form has no confirmed field for this value.") =>
     unsupported.push({ code: "UNSUPPORTED_TARGET_FIELD", field, message });
   const reject = (code, field, message) => blocking.push({ code, field, message });
+  if (operation.validationWarnings.some(({ code }) => code === "PROJECT_PLACEMENT_REVIEW")) {
+    reject("PROJECT_PLACEMENT_AMBIGUOUS", "operator", "Confirm which operator-specific project owns this detail before writing it.");
+  }
   const unmapped = (raw, fields) => {
     for (const [field, value] of Object.entries(raw ?? {})) {
       if (supplied(value) && !fields.includes(field)) retain(field);

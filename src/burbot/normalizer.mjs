@@ -360,7 +360,11 @@ function normalizeDocument(entry) {
   return {
     ...rowIdentity(entry),
     label: text(row.label) ?? text(row.document_type_key),
+    displayName: text(row.display_name) ?? text(row.label),
     purpose: text(row.purpose) ?? text(row.notes),
+    physicalPurpose: text(row.physical_purpose),
+    intendedUse: text(row.intended_use) ?? text(row.purpose),
+    hasFields: typeof row.has_fields === "boolean" ? row.has_fields : null,
     requirement: text(row.requirement) ?? "UNKNOWN",
     fulfillmentMode:
       fulfillmentMode ?? (originalFileSourceId ? "OPERATOR_TEMPLATE" : "WITHOUT_OPERATOR_TEMPLATE"),

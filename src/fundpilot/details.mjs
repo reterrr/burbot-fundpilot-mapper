@@ -213,7 +213,7 @@ async function targetFiles(scope, owner) {
       }
     }
     const name = await file.getAttribute("data-file-name") ?? (await file.textContent())?.trim();
-    if (identity && name) candidates.set(identity, { id: identity, name });
+    if (identity && name) candidates.set(identity, { id: identity, name, sha256: await file.getAttribute("data-sha256") });
   }
   const search = scope.getByRole("searchbox", { name: "Szukaj pliku", exact: true });
   const empty = scope.getByText(/^(?:Brak (?:plików|dokumentów)|Nie znaleziono plików)[.!]?$/iu);
@@ -266,14 +266,15 @@ export async function inspectDetail(page, request, entry, origin) {
       const files = await targetFiles(scope, context.owner);
       const exact = files.filter(({ name }) => normalized(name) === normalized(asset.name));
       const possible = files.filter(({ name }) => normalized(name) === normalized(operation.payload.name));
-      if (exact.length === 1) {
-        // The visible saved name contains the SHA-256 of the bytes supplied to FundPilot.
+      if (exact.length === 1 && (exact[0].sha256?.toLowerCase() === asset.sha256 ||
+          entry?.fileArtifact?.sha256 === asset.sha256 && (entry.target?.id === exact[0].id || entry.pending))) {
+        // A digest-derived filename corroborates a scoped write checkpoint.
         const unsupported = Object.keys(payload).map((field) => ({ code: "UPLOAD_METADATA_NOT_READABLE",
           field, message: "Verify the persisted upload classification in FundPilot." }));
         return found(exact[0], [], { unsupported });
       }
-      if (exact.length > 1 || possible.length) return ambiguous([...exact, ...possible],
-        "Several files match, or an existing original filename has no confirmed content digest.");
+      if (exact.length || possible.length) return ambiguous([...new Set([...exact, ...possible])],
+        "Review the existing file identity. Its name alone cannot confirm the content digest.");
       if (entry?.target && files.some((file) => file.id === entry.target.id)) {
         return found(files.find((file) => file.id === entry.target.id), ["sha256"]);
       }

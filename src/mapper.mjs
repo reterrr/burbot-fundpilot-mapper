@@ -1,11 +1,12 @@
 import { realpath } from "node:fs/promises";
-import { resolve, dirname } from "node:path";
+import { resolve, basename, dirname } from "node:path";
 import { parseArgs } from "node:util";
-import { readPortableInput, normalizePortable } from "./burbot/portable.mjs";
+import { readPortableInput, normalizePortable, resolvePortableDependencies } from "./burbot/portable.mjs";
+import { BurbotApi } from "./burbot/mapper-api.mjs";
 import { connectFundPilot } from "./fundpilot/browser.mjs";
 import { buildPlan } from "./migration/planner.mjs";
 import { migrate, writeReports } from "./migration/run.mjs";
-import { Files } from "./migration/files.mjs";
+import { Files, MiB } from "./migration/files.mjs";
 import { loadRegistry } from "./migration/registry.mjs";
 import { formatMigrationReview } from "./migration/review-links.mjs";
 import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
@@ -20,10 +21,35 @@ The default mode is plan. A single supported export in the input directory is se
   --downloads DIR      Default downloads/
   --out DIR            Default migration-output/
   --local-files DIR    Directory of original files for download recovery
-  --file-origin URL    Reachable origin of the Burbot loopback file service
+  --file-origin URL    Burbot loopback origin, default BURBOT_MAPPER_URL or http://127.0.0.1:8765
   --base-url URL       Default FUNDPILOT_URL or https://fundpilot.pl
   --namespace NAME     Identity namespace, default workspace
+  --confirm-production  Explicit authorization for apply/resume on fundpilot.pl
 `;
+
+const fixtures = new Set(["arleg-fixture", "grant-r16", "round-r16", "round-demo"]);
+
+function authorizeWrite(document, path, target, readOnly, confirmed) {
+  const host = target.hostname.replace(/\.$/u, "");
+  const production = host === "fundpilot.pl" || host.endsWith(".fundpilot.pl");
+  if (production && !readOnly) {
+    if (document.synthetic === true || document.fixture === true ||
+        /^(?:burbot-portable-smoke-test|synthetic-workspace)\.json$/iu.test(basename(path)) ||
+        document.objects.some((object) => fixtures.has(object?.key))) {
+      throw new MigrationError("SYNTHETIC_PRODUCTION_INPUT", "The synthetic fixture is restricted to an isolated FundPilot instance.");
+    }
+    if (!confirmed) throw new MigrationError("PRODUCTION_WRITE_NOT_CONFIRMED", "Use --confirm-production to explicitly authorize an apply or resume against fundpilot.pl.");
+  }
+  return production;
+}
+
+function configuredInt(name, fallback, min, max) {
+  const value = Number(process.env[name] || fallback);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new MigrationError("INVALID_CONFIGURATION", `${name} must be an integer from ${min} to ${max}.`);
+  }
+  return value;
+}
 
 async function main() {
   let options;
@@ -38,6 +64,7 @@ async function main() {
       "local-files": { type: "string" }, "file-origin": { type: "string" },
       "base-url": { type: "string", default: process.env.FUNDPILOT_URL || "https://fundpilot.pl" },
       namespace: { type: "string", default: "workspace" },
+      "confirm-production": { type: "boolean" },
     } }));
   } catch {
     throw new MigrationError("INVALID_OPTIONS", "Invalid migration options. Run with --help for usage.");
@@ -57,20 +84,33 @@ async function main() {
   if (dirname(await realpath(input.path)) === await realpath(output).catch(() => output)) {
     throw new MigrationError("OUTPUT_OVERLAP", "Choose an output directory separate from the input export.");
   }
-  const model = normalizePortable(input.document, { file: input.path, fingerprint: input.fingerprint });
-  const { plan } = buildPlan(model);
   const readOnly = ["plan", "verify"].includes(options.mode);
+  const target = webUrl(options["base-url"]);
+  if (!target || target.pathname !== "/" || target.search || target.hash) {
+    throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
+  }
+  const production = authorizeWrite(input.document, input.path, target, readOnly, options["confirm-production"]);
+  const uploadLimit = configuredInt("FUNDPILOT_UPLOAD_MAX_MIB", 25, 1, production ? 25 : 100) * MiB;
+  const burbot = new BurbotApi({ url: options["file-origin"] || process.env.BURBOT_MAPPER_URL || undefined,
+    token: process.env.BURBOT_MAPPER_TOKEN });
+  const files = new Files({ directory: options.downloads, localDirectory: options["local-files"], burbot,
+    maxBytes: configuredInt("MAPPER_DOWNLOAD_MAX_MIB", 100, 1, 100) * MiB,
+    timeoutMs: configuredInt("MAPPER_FILE_TIMEOUT_MS", 30_000, 250, 300_000) });
+  const { recovered, issues } = await resolvePortableDependencies(input.document, burbot);
+  if (recovered.length) authorizeWrite({ objects: recovered }, input.path, target, readOnly, options["confirm-production"]);
+  const model = normalizePortable(input.document, { file: input.path, fingerprint: input.fingerprint, recovered, issues });
+  const { plan } = buildPlan(model);
   let browser;
   let registry;
   let reports;
+  let connectionProblem;
   try {
-    const origin = webUrl(options["base-url"])?.origin;
-    if (!origin) throw new MigrationError("INVALID_TARGET", "Set a valid FundPilot HTTP(S) origin.");
-    registry = await loadRegistry(options.data, JSON.stringify([origin, options.namespace]));
-    browser = await connectFundPilot({ baseUrl: options["base-url"], authPath: options.auth, readOnly });
-    reports = await migrate({ plan, remote: browser.remote, registry, mode: options.mode,
-      files: new Files({ directory: options.downloads, localDirectory: options["local-files"],
-        fileOrigin: options["file-origin"] }) });
+    registry = await loadRegistry(options.data, JSON.stringify([target.origin, options.namespace]));
+    try { browser = await connectFundPilot({ baseUrl: target.origin, authPath: options.auth, readOnly }); }
+    catch (error) { connectionProblem = diagnostic(error, "The FundPilot connection could not be opened."); }
+    const remote = browser?.remote ?? { lookup: async () => ({ status: "LOOKUP_FAILED", problem: connectionProblem }) };
+    reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit });
+    if (connectionProblem) reports["summary.json"].error = connectionProblem;
     await writeReports(output, reports);
   } catch (error) {
     const problem = diagnostic(error, "The migration could not finish. Check directory access and the FundPilot connection.");
@@ -78,20 +118,32 @@ async function main() {
       "summary.json": { version: 1, mode: options.mode, source: plan.source, error: problem },
       "plan.json": plan, "conflicts.json": { source: plan.blockingIssues, error: problem },
       "reconciliation.json": [], "execution.json": [], "verification.json": [],
+      "issues.json": { version: 1, source: plan.source, sourceIssues: plan.blockingIssues, error: problem },
     }).catch(() => {});
     throw new MigrationError(problem.code, problem.message);
   } finally {
     try { await browser?.close(); } finally { registry?.close(); }
   }
-  const { counts, verified, fileFailures, unsupportedFields, operations } = reports["summary.json"];
-  console.log("FundPilot " + options.mode + " completed for " + operations + " operations.");
+  const { counts, verified, operations, totalBurbotEntities, fileFailures, fileCounts, entities } = reports["summary.json"];
+  const printableInput = basename(input.path).replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
+  console.log("BURBOT → FUNDPILOT MIGRATION\n");
+  console.log(`Input ${printableInput} | ${options.mode} | ${totalBurbotEntities} objects | ${operations} operations`);
+  console.log(`Recovered parent identities ${recovered.length} | verified operations ${verified}`);
   for (const [status, count] of Object.entries(counts)) if (count) console.log(status + " " + count);
-  console.log("Verified " + verified + ", file failures " + fileFailures +
-    ", retained unsupported fields " + unsupportedFields + ". Six reports written.");
+  for (const [type, label] of [["OPERATOR", "Operators"], ["OPERATOR_PROJECT", "Projects"], ["RECRUITMENT", "Recruitments"]]) {
+    const group = entities[type] ?? {};
+    console.log(`${label}  Existing ${(group.EXISTS ?? 0) + (group.UNCHANGED ?? 0) + (group.VERIFIED ?? 0)}` +
+      ` | New ${group.NEW ?? 0} | Created ${group.CREATED ?? 0} | Ambiguous ${group.AMBIGUOUS ?? 0}`);
+  }
+  console.log(`Files  Burbot SQLite ${fileCounts.BURBOT_SQLITE} | Remote URLs ${fileCounts.REMOTE_URL} | Cache ${fileCounts.CACHE}` +
+    ` | Local recovery ${fileCounts.LOCAL_RECOVERY} | Requiring review ${fileFailures}`);
+  if (connectionProblem) console.log(`${connectionProblem.code} ${connectionProblem.message}`);
   const review = formatMigrationReview(reports, { baseUrl: options["base-url"] });
   if (review) console.log(review);
   else console.log("No actionable issues or unmapped fields.");
-  if (counts.FAILED || (options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE))) {
+  console.log("Complete issue list  " + resolve(output, "issues.json"));
+  if (connectionProblem) process.exitCode = 1;
+  else if (counts.FAILED || (options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE))) {
     process.exitCode = 2;
   }
 }
