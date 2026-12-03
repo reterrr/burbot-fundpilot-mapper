@@ -1,0 +1,31 @@
+name: Migration tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable-migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build the pinned browser container
+        run: docker compose -p fundpilot-mapper-ci build
+      - name: Exercise all modes with Compose and a disposable FundPilot fixture
+        env:
+          MAPPER_TEST_COMPOSE: "1"
+        run: |
+          export FUNDPILOT_UID="$(id -u)" FUNDPILOT_GID="$(id -g)"
+          npm run test:browser

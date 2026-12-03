@@ -3,17 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Read-only migration planner for Burbot workspace data and FundPilot.",
+  "description": "Migrate native Burbot Portable JSON into verified FundPilot drafts.",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.16"
   },
   "scripts": {
-    "start": "node src/cli.mjs",
+    "start": "node src/mapper.mjs",
     "migration:plan": "node src/cli.mjs",
-    "test": "node --test",
-    "browser:install": "playwright install chromium"
+    "test": "node --test test/*.test.mjs",
+    "browser:install": "playwright install chromium",
+    "test:browser": "node --test verification/mock-ui.test.mjs",
+    "test:live": "node --test verification/live-fundpilot.test.mjs",
+    "auth:save": "playwright codegen --save-storage=.auth/fundpilot.json"
   },
-  "devDependencies": {
+  "dependencies": {
     "playwright": "1.65.1"
   }
 }

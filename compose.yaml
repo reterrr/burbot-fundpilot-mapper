@@ -1,0 +1,16 @@
+services:
+  mapper:
+    build: .
+    init: true
+    shm_size: 512m
+    user: "${FUNDPILOT_UID:-1000}:${FUNDPILOT_GID:-1000}"
+    environment:
+      FUNDPILOT_URL: ${FUNDPILOT_URL:-https://fundpilot.pl}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./imports:/input:ro
+      - ./.auth:/app/.auth:ro
+      - ./migration-data:/data
+      - ./downloads:/downloads
+      - ./migration-output:/output

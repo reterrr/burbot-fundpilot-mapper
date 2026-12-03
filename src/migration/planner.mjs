@@ -1,6 +1,6 @@
 import { normalizeBurbotState } from "../burbot/normalizer.mjs";
 
-const operationId = (entityType, ...parts) =>
+export const operationId = (entityType, ...parts) =>
   [entityType.toLowerCase(), ...parts.map((part) => encodeURIComponent(part))].join(":");
 const index = (rows, key) => new Map(rows.map((row) => [row[key], row]));
 const unique = (values) => [...new Set(values)];
@@ -47,7 +47,10 @@ function geographyIdentityIsKnown(row) {
 }
 
 export function buildMigrationPlan(state) {
-  const model = normalizeBurbotState(state);
+  return buildPlan(normalizeBurbotState(state));
+}
+
+export function buildPlan(model) {
   const {
     source,
     operators,
@@ -787,6 +790,7 @@ export function buildMigrationPlan(state) {
       source,
       operations,
       serviceCategories,
+      ...(model.provenance && { provenance: model.provenance, retainedFields: model.retainedFields }),
       duplicateCandidates,
       missingReferences,
       blockingIssues: blocks,

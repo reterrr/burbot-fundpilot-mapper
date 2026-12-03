@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "offset_unit": "unicode_codepoint",
+  "sources": [
+    {"key":"public-rules","type":"HTML","url":"https://operator.example/rules","snapshot":{"text":"🧭 Zgorzelec","captured_at":"2026-03-10T00:00:00Z"}},
+    {"key":"attachment","type":"PDF","url":"http://127.0.0.1:8765/files/application.pdf","snapshot":{"text":""}}
+  ],
+  "objects": [
+    {"key":"round-r16","type":"recruitment","source_url":"https://operator.example/apply","data":{
+      "external_number":"Nabór demonstracyjny R16","source_number":"R16/2026","project_id":{"$ref":"grant-r16"},
+      "status":"AKTYWNY","dataRozpoczeciaOd":"2026-12-01","dataZakonczeniaDo":"2026-12-20",
+      "urlOgloszenia":"https://operator.example/apply","eligible_entities":"Mikroprzedsiębiorstwa",
+      "funding_conditions":"Zgodnie z regulaminem.","application_instructions":"Wyślij wniosek."
+    },
+    "operators":[{"key":"leading","operator":{"$ref":"arleg-fixture"},"operator_type":"GLOWNY"}],
+    "geography":[{"key":"county","type":"POWIAT","role":"OBEJMUJE","name":"powiat zgorzelecki",
+      "terytCode":"0225","operator":{"$ref":"arleg-fixture"},
+      "evidence":{"value":[{"source":"public-rules","char_start":2,"char_end":11,"raw_value":"Zgorzelec"}]}},
+      {"key":"excluded-region","type":"WOJEWODZTWO","role":"WYKLUCZA","name":"lubuskie","terytCode":"08","operator":{"$ref":"arleg-fixture"}}],
+    "financing":[
+      {"key":"micro-training","company_size":"MICRO","service":"training","data":{"refund_percent_min":75,"refund_percent_avg":75,"refund_percent_max":75,"own_contribution_form":"CASH","max_amount_pln":14000,"max_per_person_pln":2000,"notes":"Limit na osobę."}},
+      {"key":"small-general","company_size":"SMALL","data":{"refund_percent_min":60,"refund_percent_avg":60,"refund_percent_max":60,"own_contribution_form":"WAGES"}}
+    ],
+    "files":[
+      {"key":"application","source":"attachment","source_page":"public-rules","metadata":{
+        "display_name":"Formularz zgłoszeniowy","purpose":"Formularz do uzupełnienia","has_fields":true,"intended_use":"Zgłoszenie",
+        "client_requirement":"Obowiązkowy","signature_requirement":"Wymagany podpisany plik"}},
+      {"key":"service-card","without_template":true,"source_files":["application"],"metadata":{
+        "display_name":"Karta usługi","intended_use":"Dowód wyboru usługi","client_requirement":"Warunkowy",
+        "condition":"Gdy wybór nastąpił w BUR.","delivery_stage":"ZGLOSZENIE","responsibility":"CLIENT",
+        "required_evidence":"Karta usługi z BUR","signature_requirement":"Nie jest wymagany",
+        "source_url":"https://operator.example/rules","source_description":"Regulamin naboru"}}
+    ]},
+    {"key":"arleg-fixture","type":"operator","data":{"name":"Operator demonstracyjny","nip":"1234567890","website":"https://operator.example"},"contacts":[
+      {"key":"inbox","kind":"EMAIL","value":"hello@operator.example"},{"key":"phone","kind":"PHONE","value":"+48 000 000 000"}]},
+    {"key":"grant-r16","type":"project","data":{"name":"Dotacje szkoleniowe","number":"DEMO.06.01","type":"B2B","status":"AKTYWNY"},
+      "operators":[{"key":"project-leading","operator":{"$ref":"arleg-fixture"},"operator_type":"GLOWNY"}],
+      "services":[{"key":"training","label":"Szkolenia"},{"key":"counselling","label":"Doradztwo"}]}
+  ]
+}

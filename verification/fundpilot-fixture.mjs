@@ -1,0 +1,286 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
+
+// Exercise the accessible controls in the Codegen recordings with synthetic data.
+const admin = "/dashboard/admin/funding";
+const library = "/dashboard/funding/library";
+const html = (value) => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+  .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+const json = (value) => JSON.stringify(value).replaceAll("<", "\\u003c");
+
+function field(key, label, value, type = "text", id = "") {
+  return '<label>' + html(label) + '<input id="' + id + '" name="' + key + '" type="' + type +
+    '" value="' + html(value) + '"></label>';
+}
+
+function choice(key, label, value, options, id = "") {
+  return '<label>' + html(label) + '<select id="' + id + '" name="' + key + '">' +
+    options.map((entry) => {
+      const [id, name, operatorId] = Array.isArray(entry) ? entry : [entry, entry];
+      return '<option value="' + html(id) + '" ' + (operatorId ? 'data-operator-id="' + operatorId + '" ' : "") +
+        (String(id) === String(value ?? "") ? "selected" : "") + ">" + html(name) + "</option>";
+    }).join("") + "</select></label>";
+}
+
+const work = (id) => admin + "/rounds/" + id + "/conditions";
+const operatorPath = (id) => admin + "/operators/" + id + "/edit";
+const saveButton = '<button type="submit">Zapisz szkic</button>';
+const handleForm = String.raw`
+const form=document.querySelector('form[data-write]');
+if(form){
+ form.addEventListener('submit',async e=>{
+   e.preventDefault();
+   const payload=Object.fromEntries(new FormData(form));
+   const custom=globalThis.readDetails?.()||{};
+   const response=await fetch('/api/'+form.dataset.write,{method:'POST',
+       headers:{'content-type':'application/json'},body:JSON.stringify({...payload,...custom})});
+   if(!response.ok)return;
+   const result=await response.json();
+   if(result.redirect) location.href=result.redirect;
+ });
+}
+`;
+const choose = (form, label) => form.querySelector('select[name="' + label + '"]');
+
+export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
+  const state = {
+    requests: [], writes: [], operators: [], projects: [], rounds: [],
+    operatorFailure: false, loseOperatorResponse: false, expire: false,
+  };
+  let nextId = 700;
+  const newId = () => String(++nextId);
+  const operatorOptions = () => [["", "Wybierz"], ...state.operators.map((row) => [row.id, row.name])];
+  const projectOptions = () => [["", "Wybierz"], ...state.projects.map((p) => [p.id, p.name, p.operatorId])];
+  const variant = (row, index) => {
+    const fieldset = (name, label, entries) => choice(name, label, row[name], ["", ...entries]);
+    return '<fieldset data-variant><legend>Wariant ' + (index + 1) + '</legend>' +
+      fieldset("service", "Rodzaj usługi", [["training", "Szkolenia"], ["counselling", "Doradztwo"], "__new"]) +
+      fieldset("applicant", "Kategoria wnioskodawcy", ["enterprise", "employer_non_jsfp", "employer_jsfp"]) +
+      fieldset("companySize", "Wielkość podmiotu", ["mikro", "male", "srednie", "duze"]) +
+      field("rate", "Poziom dofinansowania", row.rate, "number") +
+      fieldset("contribution", "Wkład własny", ["monetary", "salary"]) +
+      field("companyCap", "Limit kwotowy", row.companyCap, "number") +
+      field("personCap", "Limit na osobę", row.personCap, "number") +
+      '<input name="notes" placeholder="Notatka, np. warunek stawki" value="' + html(row.notes) + '"></fieldset>';
+  };
+  const doc = (round, row, index) => {
+    const id = (name) => "doc-" + name + "-" + round.id + "-" + index;
+    const fieldset = (name, label, options, key = name) => choice(name, label, row[name], ["", ...options], id(key));
+    const input = (name, label, key = name) => field(name, label, row[name], "text", id(key));
+    const fileOptions = round.files.map((file) => [file.id, file.name]);
+    return '<fieldset data-document-row>' + input("label", "Nazwa dokumentu") + input("purpose", "Cel dokumentu") +
+      fieldset("requirement", "Wymagalność", ["required", "conditional", "informational"]) +
+      fieldset("signature", "Podpis", ["not_required", "required_file", "external_operator"]) +
+      fieldset("mode", "Tryb", ["operator_template", "without_operator_template"]) +
+      input("condition", "Kiedy dokument jest wymagany") + input("stage", "Etap dostarczenia") +
+      fieldset("responsibility", "Odpowiedzialność", ["client", "fundpilot", "shared"]) +
+      input("evidence", "Oczekiwany dokument lub dowód") + input("sourceUrl", "Adres źródła", "source") +
+      input("description", "Pochodzenie źródła", "source-description") + input("version", "Wersja dokumentu") +
+      fieldset("originalFile", "Oryginał", fileOptions, "original") +
+      fieldset("sourceFile", "Źródło wymagania", fileOptions, "source-file") + "</fieldset>";
+  };
+  function geo(role, label, previous) {
+    return '<div class="geo" data-role="' + role + '">' +
+      field("geo-" + role, label, "") +
+      '<div class="chips">' + previous.map(({ name, code }) =>
+        '<span class="chip"><button type="button" aria-label="Usuń ' + html(name) +
+        ' (' + code + ')">' + html(name) + ' (' + code + ')</button></span>').join("") +
+      '</div><div role="listbox"></div></div>';
+  }
+  function roundPage(round, docs) {
+    const values = round.values;
+    if (docs) {
+      return '<section role="region" aria-label="Dokumenty"><h1>Dokumenty</h1>' +
+        field("filter", "Szukaj pliku", "", "search") +
+        choice("show", "Pokaż", "all", ["all", "original", "prepared", "unfinished"]) +
+        '<label>Wybierz pliki operatora<input aria-label="Wybierz pliki operatora" type="file" accept=".pdf,.docx"></label>' +
+        '<span id="queue"></span><button id="upload">Wyślij kolejkę</button>' +
+        (round.files.length ? round.files.map((f) =>
+          '<p data-file-id="' + f.id + '">' + html(f.name) + "</p>").join("") : "<p>Brak plików</p>") +
+        '<form data-write="docs/' + round.id + '"><section id="docs">' +
+        round.docs.map((row, i) => doc(round, row, i)).join("") +
+        '</section><button type="button" id="add-doc">Dodaj dokument</button>' + saveButton + '</form></section>' +
+        '<script>const blank=' + json(doc(round, {}, 9999)) + String.raw`;
+document.querySelector('#add-doc').onclick=()=>{
+ const docs=document.querySelector('#docs');
+ docs.insertAdjacentHTML('beforeend',blank.replaceAll('-9999','-'+docs.children.length));
+};
+globalThis.readDetails=()=>({rows:[...document.querySelectorAll('[data-document-row]')]
+ .map(row=>Object.fromEntries([...row.querySelectorAll('input,select')].map(e=>[e.name,e.value])))});
+const picker=document.querySelector('input[type=file]');
+picker.onchange=()=>{
+ const file=picker.files[0];
+ document.querySelector('#queue').innerHTML='<label>Cel '+file.name+'<select id="purpose"><option></option><option>form</option><option>regulations</option><option>instructions</option><option>other</option></select></label>'+
+ '<label>Pola '+file.name+'<select id="has-fields"><option></option><option>true</option><option>false</option></select></label>';
+};
+document.querySelector('#upload').onclick=async()=>{
+ const file=picker.files[0];
+ const response=await fetch('/api/upload/` + round.id + String.raw`',{method:'POST',
+   headers:{'content-type':'application/json'},
+   body:JSON.stringify({name:file.name,bytes:Array.from(new Uint8Array(await file.arrayBuffer())),
+     purpose:document.querySelector('#purpose').value,hasFields:document.querySelector('#has-fields').value})});
+ if(response.ok) location.reload();
+};
+</script>`;
+    }
+    const dates = [["startDate", "Data rozpoczęcia naboru", "date"], ["endDate", "Data zakończenia naboru", "date"],
+      ["startAt", "Dokładny początek z godziną (opcjonalnie)", "datetime-local"],
+      ["endAt", "Dokładna godzina operatora (opcjonalnie)", "datetime-local"]];
+    return '<h1>' + html(round.name) + '</h1><a href="' + work(round.id) + '?tab=documents">Dokumenty</a>' +
+      '<section role="region" aria-label="Dane i warunki"><form data-write="conditions/' + round.id + '">' +
+      field("name", "Nazwa robocza naboru", round.name) + choice("operatorId", "Operator", round.operatorId, operatorOptions()) +
+      choice("programId", "Istniejący program", values.programId, projectOptions()) +
+      choice("officialState", "Numer oficjalny", values.officialState ?? (round.official ? "provided" : "unknown"),
+        ["provided", "unknown", "not_issued", "not_in_announcement"]) +
+      field("official", "Oficjalny identyfikator", round.official) +
+      field("program", "Program lub projekt", values.program) + field("programCode", "Kod programu (opcjonalnie)", values.programCode) +
+      choice("operatorStatus", "Status u operatora", values.operatorStatus, ["", "upcoming", "active", "closed"]) +
+      choice("closing", "Sposób zakończenia naboru", values.closing, ["", "dated", "until_allocation", "no_deadline"]) +
+      dates.map(([name, label, type]) => field(name, label, values[name], type)).join("") +
+      choice("aidBasis", "Podstawa pomocy", values.aidBasis, ["", "de_minimis", "gber_training", "mixed", "other"]) +
+      [["announcementUrl", "Adres oficjalnego naboru"], ["eligible", "Kwalifikujące się podmioty"],
+        ["aidConditions", "Warunki pomocy i wsparcia"], ["application", "Instrukcja składania wniosku"]]
+        .map(([key, label]) => field(key, label, values[key])).join("") +
+      geo("OBEJMUJE", "Obszar kwalifikowalności", round.geo.OBEJMUJE) +
+      geo("WYKLUCZA", "Wykluczone obszary", round.geo.WYKLUCZA) +
+      '<div id="variants">' + round.variants.map(variant).join("") + '</div>' +
+      '<button type="button" id="add-variant">Dodaj wariant</button>' + saveButton + '</form></section>' +
+      '<script>const variant=' + json(variant({}, 9998)) + String.raw`;
+document.querySelector('#add-variant').onclick=()=>{
+ const variants=document.querySelector('#variants');
+ variants.insertAdjacentHTML('beforeend',variant.replace('Wariant 9999','Wariant '+(variants.children.length+1)));
+};
+for(const group of document.querySelectorAll('.geo')){
+ group.querySelector('input').oninput=e=>{
+  const choices=[['Zgorzelecki','0225'],['Lubuskie','08']];
+  group.querySelector('[role=listbox]').replaceChildren(...choices.map(([name,code])=>{
+   const b=document.createElement('button');
+   b.type='button';
+   b.textContent=name+' ('+code+')';
+   b.onclick=()=>{
+    e.target.value='';
+    group.querySelector('[role=listbox]').replaceChildren();
+    const chip=document.createElement('button');
+    chip.type='button';
+    chip.textContent=name+' ('+code+')';
+    chip.ariaLabel='Usuń '+chip.textContent;
+    group.querySelector('.chips').append(chip);
+   };
+   return b;
+  }));
+ };
+}
+globalThis.readDetails=()=>{
+ const geo=Object.fromEntries([...document.querySelectorAll('.geo')].map(group=>[group.dataset.role,
+  [...group.querySelectorAll('.chips button')].map(chip=>{
+    const [,name,code]=chip.textContent.match(/^(.*?) \((.*?)\)$/);
+    return {name,code};
+  })]));
+ const variants=[...document.querySelectorAll('[data-variant]')].map(row=>
+    Object.fromEntries([...row.querySelectorAll('input,select')].map(el=>[el.name,el.value])));
+ return {geo,variants};
+};
+</script>`;
+  }
+
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    state.requests.push([req.method, url.pathname]);
+    const send = (body, status = 200) => {
+      res.writeHead(status, { "content-type": "text/html;charset=utf-8" });
+      res.end('<!doctype html><meta charset="utf-8"><main>' + body + "</main><script>" + handleForm + "</script>");
+    };
+    if (state.expire && url.pathname.startsWith("/dashboard")) {
+      res.writeHead(302, { location: "/login" });
+      return res.end();
+    }
+    if (req.method === "POST") {
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const data = JSON.parse(Buffer.concat(parts).toString());
+      const [, , action, id] = url.pathname.split("/");
+      state.writes.push({ action, id, data });
+      let redirect;
+      if (action === "operator") {
+        const operator = { ...data, id: newId() };
+        state.operators.push(operator);
+        if (state.loseOperatorResponse) {
+          state.loseOperatorResponse = false;
+          res.writeHead(503).end();
+          return;
+        }
+        redirect = operatorPath(operator.id);
+      } else if (action === "project") {
+        const project = { ...data, id: newId() };
+        state.projects.push(project);
+        redirect = library + "?programId=" + project.id;
+      } else if (action === "round") {
+        const round = { ...data, id: newId(), values: {}, files: [], docs: [], variants: [],
+          geo: { OBEJMUJE: [], WYKLUCZA: [] } };
+        state.rounds.push(round);
+        redirect = work(round.id);
+      } else {
+        const round = state.rounds.find((r) => r.id === id);
+        if (!round) return send("Missing", 404);
+        if (action === "conditions") {
+          const { variants, geo, ...values } = data;
+          Object.assign(round.values, values);
+          round.official = values.official;
+          round.geo = geo;
+          round.variants = variants;
+          redirect = work(id);
+        } else if (action === "upload") {
+          round.files.push({ id: newId(), ...data });
+        } else if (action === "docs") {
+          round.docs = data.rows;
+          redirect = work(id) + "?tab=documents";
+        } else return send("Unexpected operation", 400);
+      }
+      return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ redirect }));
+    }
+    if (url.pathname === "/login") return send("<h1>Logowanie</h1>");
+    if (url.pathname === admin && url.searchParams.get("view") === "institutions") {
+      if (state.operatorFailure) return send("<h1>Service unavailable</h1>", 503);
+      const offset = Number(url.searchParams.get("page") ?? 0);
+      const rows = state.operators.slice(offset, offset + 1);
+      const pagination = state.operators.length > 1 ?
+        (offset + 1 < state.operators.length
+          ? '<a href="' + admin + '?view=institutions&page=' + (offset + 1) + '">Następna strona</a>'
+          : '<button disabled>Następna strona</button>') : "";
+      return send(field("operator-search", "Szukaj operatorów") +
+        (rows.length ? '<table><tbody>' + rows.map((r) => '<tr><td>' + html(r.name) + '</td><td><a href="' +
+          operatorPath(r.id) + '">Edytuj operatora ' + html(r.name) + '</a></td></tr>').join("") +
+          '</tbody></table>' + pagination : '<p>Brak operatorów</p>'));
+    }
+    if (url.pathname === admin) {
+      return send(field("round-search", "Szukaj naboru", "", "search") + (state.rounds.length ?
+        state.rounds.map((r) => '<button data-operator-id="' + r.operatorId + '" data-round-id="' + r.id +
+          '" aria-label="Otwórz nabór ' + html(r.name) + '">' + html(r.name) + '</button>').join("") :
+        "<p>Brak naborów</p>"));
+    }
+    if (url.pathname === admin + "/operators/new" || /\/operators\/\d+\/edit$/u.test(url.pathname)) {
+      const editing = state.operators.find((o) => operatorPath(o.id) === url.pathname) ?? {};
+      return send('<form data-write="operator">' + field("name", "Nazwa operatora", editing.name) +
+        field("website", "Strona WWW", editing.website) + field("email", "Email", editing.email) +
+        field("phone", "Telefon", editing.phone) + '<button>Zapisz operatora</button></form>');
+    }
+    if (url.pathname === library) {
+      return send(choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) +
+        '<button onclick="this.nextElementSibling.hidden=false">Dodaj projekt operatora</button>' +
+        '<form hidden data-write="project">' + choice("operatorId", "Operator finansujący", "", operatorOptions()) +
+        field("name", "Nazwa projektu operatora") + '<button>Dodaj projekt</button></form>');
+    }
+    if (url.pathname === admin + "/rounds/new") {
+      return send('<form data-write="round">' + choice("operatorId", "Operator", "", operatorOptions()) +
+        field("name", "Nazwa robocza naboru") + field("official", "Numer oficjalny (opcjonalnie)") +
+        '<button>Utwórz szkic i uzupełnij dane</button></form>');
+    }
+    const round = state.rounds.find((r) => work(r.id) === url.pathname);
+    if (round) return send(roundPage(round, url.searchParams.get("tab") === "documents"));
+    return send("<h1>Strona nie znaleziona</h1>", 404);
+  });
+  server.listen(0, listen);
+  await once(server, "listening");
+  const port = server.address().port;
+  return { state, port, origin: "http://127.0.0.1:" + port, close: () => server.close() };
+}
