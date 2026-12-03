@@ -87,7 +87,7 @@ function operatorSignals(source, target) {
 }
 
 export async function findExistingOperator(page, operator, {
-  origin = originOf(page), mapped, list = () => listOperators(page, origin),
+  origin = originOf(page), mapped, list = () => listOperators(page, origin), read = (pointer) => readOperator(page, pointer, origin),
 } = {}) {
   return safeLookup(async () => {
     const pointers = await list();
@@ -95,14 +95,12 @@ export async function findExistingOperator(page, operator, {
     const exact = [];
     const named = [];
     for (const pointer of pointers) {
-      const target = await readOperator(page, pointer, origin);
+      const target = await read(pointer);
       const signals = operatorSignals(operator, target.fields);
       const name = normalized(operator.name) === normalized(target.name);
       if (name) named.push(target.id);
       const matchesIdentifier = signals.some(([a, b]) => a === b);
-      const differentWebsite = comparableUrl(operator.website) && comparableUrl(target.fields.website)
-        && comparableUrl(operator.website) !== comparableUrl(target.fields.website);
-      if ((name && !differentWebsite) || matchesIdentifier || pointer.id === mapped?.id) matches.push(target);
+      if (name || matchesIdentifier || pointer.id === mapped?.id) matches.push(target);
       // A committed registry ID is strong evidence when the record still has a corroborating field.
       if ((name && matchesIdentifier) ||
           (pointer.id === mapped?.id && (name || matchesIdentifier))) exact.push(target);
@@ -121,37 +119,48 @@ function projectPointer(origin, id) {
   return { id, url: new URL(PATH.library + "?programId=" + id, origin).href };
 }
 
+const projectSelector = (page) => page.getByRole("combobox", { name: "Projekt operatora", exact: true })
+  .and(page.locator("select")).filter({ visible: true });
+
 async function libraryEntries(page, origin) {
   await navigate(page, PATH.library, origin);
-  const selector = labeled(page, "Projekt operatora");
+  const selector = projectSelector(page);
   await selector.waitFor();
-  const filter = labeled(page, "Operator finansujący").filter({ visible: true });
-  if (await filter.count() === 1 && await filter.evaluate((el) => el.tagName) === "SELECT") {
-    const operators = (await selectOptions(filter)).filter((item) => numericId(item.value) && !item.disabled);
-    if (operators.length) {
-      const entries = [];
-      for (const option of operators) {
-        await filter.selectOption(option.value);
-        await settled(page);
-        for (const project of await selectOptions(selector)) {
-          if (numericId(project.value)) entries.push({ ...project, operatorId: project.operatorId ?? option.value });
-        }
-      }
-      const ownership = new Map();
-      for (const item of entries) {
-        if (ownership.has(item.value) && ownership.get(item.value)?.operatorId !== item.operatorId) {
-          throw new MigrationError("INCOMPLETE_LOOKUP", "The library operator filter did not scope projects uniquely.");
-        }
-        ownership.set(item.value, item);
-      }
-      return [...ownership.values()];
-    }
+  if (await selector.count() !== 1) {
+    throw new MigrationError("INCOMPLETE_LOOKUP", "The FundPilot project catalogue could not be enumerated.");
   }
-  return (await selectOptions(selector)).filter((item) => numericId(item.value));
+  const options = await selectOptions(selector);
+  if (!options.length || options.some(({ value }) => value && !numericId(value))) {
+    throw new MigrationError("INCOMPLETE_LOOKUP", "The FundPilot project catalogue has an unknown placeholder or incomplete state.");
+  }
+  return options.filter(({ value }) => numericId(value));
+}
+
+async function readProjectOwnership(page, pointer, origin) {
+  const url = await navigate(page, pointer.url, origin);
+  const selector = projectSelector(page);
+  await selector.waitFor();
+  if (url.pathname !== PATH.library || url.searchParams.get("programId") !== pointer.id ||
+      await selector.count() !== 1 || await selector.inputValue() !== pointer.id) return { confirmed: false, ids: [] };
+  const options = (await selectOptions(selector)).filter(({ value }) => value === pointer.id);
+  if (options.length !== 1) return { confirmed: false, ids: [] };
+  // The recorder also labels the editable *add project* control "Operator
+  // finansujący". Only a read-only owner or a link scoped to the selected
+  // project can corroborate an owner from the saved project option.
+  const area = page.getByRole("region", { name: "Projekt operatora", exact: true }).filter({ visible: true });
+  const owner = labeled(area, "Operator finansujący").filter({ visible: true });
+  const scopedLinks = area.locator('a[href*="/funding/operators/"]').filter({ visible: true });
+  const pointers = await Promise.all((await scopedLinks.all()).map(async (link) =>
+    targetUrl(await link.getAttribute("href"), page, operatorPattern)?.id));
+  const readOnlyOwner = await owner.count() === 1 && await owner.isDisabled()
+    ? numericId(await owner.inputValue().catch(() => null)) : null;
+  const [option] = options;
+  return { confirmed: true, option, ids: [numericId(option.operatorId), readOnlyOwner, ...pointers].filter(Boolean) };
 }
 
 export async function findExistingOperatorProject(page, project, operatorId, {
   origin = originOf(page), mapped, operator, list = () => libraryEntries(page, origin),
+  read = (pointer) => readProjectOwnership(page, pointer, origin),
 } = {}) {
   return safeLookup(async () => {
     if (!numericId(operatorId)) return failed("PROJECT_OPERATOR_REQUIRED", "Resolve the FundPilot operator first.");
@@ -164,18 +173,10 @@ export async function findExistingOperatorProject(page, project, operatorId, {
       const sameCode = project.code && option.code && normalized(project.code) === normalized(option.code);
       if (!sameName && !sameCode && id !== mapped?.id) continue;
       const pointer = projectPointer(origin, id);
-      let scope = numericId(option.operatorId);
-      if (!scope && operator?.nameUnique && normalized(option.operatorName) === normalized(operator.name)) {
-        scope = operatorId;
-      }
-      if (!scope) {
-        await navigate(page, pointer.url, origin);
-        const owner = labeled(page, "Operator finansujący");
-        if (await visible(owner) === 1 && await owner.evaluate((el) => el.tagName) === "SELECT") {
-          scope = numericId(await owner.inputValue());
-        }
-        if (!scope) scope = await operatorFrom(page, page);
-      }
+      const detail = await read(pointer);
+      const scopes = new Set([numericId(option.operatorId), ...detail.ids].filter(Boolean));
+      if (operator?.nameUnique && normalized(detail.option?.operatorName) === normalized(operator.name)) scopes.add(operatorId);
+      const [scope] = detail.confirmed && detail.option.label === option.label && scopes.size === 1 ? scopes : [];
       if (scope && scope !== operatorId && id !== mapped?.id) continue;
       const target = { ...pointer, scope: scope ?? "", operatorId: scope, name: option.label };
       relevant.push(target);
@@ -291,6 +292,7 @@ export async function readRound(page, pointer, origin) {
 
 export async function findExistingRecruitment(page, recruitment, operatorId, {
   origin = originOf(page), project, mapped, pending, list = () => listRecruitments(page, origin),
+  read = (pointer) => readRound(page, pointer, origin),
 } = {}) {
   return safeLookup(async () => {
     if (!numericId(operatorId) || !numericId(project?.id)) {
@@ -301,7 +303,7 @@ export async function findExistingRecruitment(page, recruitment, operatorId, {
     const exact = [];
     for (const pointer of pointers) {
       if (pointer.operatorId && pointer.operatorId !== operatorId && pointer.id !== mapped?.id) continue;
-      const target = await readRound(page, pointer, origin);
+      const target = await read(pointer);
       const sameName = normalized(recruitment.name) === normalized(target.name);
       const sameNumber = recruitment.official && target.fields.official
         && normalized(recruitment.official) === normalized(target.fields.official);
@@ -336,5 +338,5 @@ export async function findExistingRecruitment(page, recruitment, operatorId, {
   });
 }
 
-export const identityLists = { listOperators, listRecruitments, libraryEntries };
+export const identityLists = { listOperators, listRecruitments, libraryEntries, readOperator, readRound, readProjectOwnership };
 export { safeLookup, operatorPattern, roundPattern };

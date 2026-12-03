@@ -140,6 +140,7 @@ export function buildPlan(model) {
         code: "BLOCKED_DEPENDENCY",
         message: "Resolve the blocking issues on the prerequisite operations.",
         operationIds: blockedDependencies,
+        dependencies: blockedDependencies,
       });
     }
     const operation = {
@@ -640,7 +641,7 @@ export function buildPlan(model) {
   const fileOperations = new Map();
   for (const file of physicalFiles) {
     const ctx = context("PHYSICAL_FILE", file.sourceObjectId, "fileSources", file.key);
-    const dependencies = ownerDependencies(file, ctx, { allowOperator: true });
+    const dependencies = ownerDependencies(file, ctx, { allowOperator: true, conditions: true });
     if (!file.name) block(ctx, "FILE_NAME_REQUIRED", "The physical file name is missing.");
     if (!webUrl(file.url))
       block(
@@ -668,7 +669,7 @@ export function buildPlan(model) {
       "documentRequirements",
       document.key,
     );
-    const dependencies = ownerDependencies(document, ctx);
+    const dependencies = ownerDependencies(document, ctx, { conditions: true });
     if (!document.label)
       block(ctx, "DOCUMENT_LABEL_REQUIRED", "The logical requirement label is missing.");
     if (!requirements.has(document.requirement))
@@ -791,6 +792,7 @@ export function buildPlan(model) {
       operations,
       serviceCategories,
       ...(model.provenance && { provenance: model.provenance, retainedFields: model.retainedFields }),
+      ...(model.recoveredDependencies?.length && { recoveredDependencies: model.recoveredDependencies }),
       duplicateCandidates,
       missingReferences,
       blockingIssues: blocks,

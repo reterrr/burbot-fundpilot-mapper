@@ -1,15 +1,37 @@
 # Burbot Portable JSON → FundPilot
 
-The mapper reads a native `burbot-portable-*.json` export from the Firefox
-extension and migrates eligible records into FundPilot drafts. It uses the
-exported object and row keys, so a later export of selected objects can reuse
-the same migration registry. The original Burbot database is unnecessary.
+Supply one native Burbot Portable v1 JSON export. The mapper builds a migration
+plan from its object and row keys, resolves accessible documents, and looks up
+the corresponding FundPilot records. Eligible writes create or complete drafts.
+Keep the migration registry between exports of the same workspace.
 
 ## First run
 
-1. In Burbot choose **Eksportuj wszystkie dane JSON** or **Eksportuj zestaw**.
-2. On the machine running Docker, create the runtime directories and put the
-   JSON in `imports/`.
+1. In Burbot export the desired selection and its parents as Portable v1. The
+   workspace View export includes dependencies. **Eksportuj zestaw** exports
+   only the displayed selection, so include its related objects if it omits
+   their references. Put the resulting JSON in `imports/`.
+2. On the Linux Docker host, start the DB service if your selection references
+   SQLite uploads. Generate a shared token once and set it in both shells or
+   in each repository's private `.env` file.
+
+   ```sh
+   # In the Burbot Firefox extension checkout
+   npm install
+   export BURBOT_MAPPER_TOKEN="$(openssl rand -hex 32)"
+   npm run db
+   ```
+
+   Start with the service bound to `127.0.0.1:8765`. Compose uses Linux host
+   networking so the container can reach that loopback address. Run both
+   processes on the same host with a Docker Engine configuration that shares
+   the host network namespace. The container runs as your user with dropped
+   capabilities and publishes no ports. Leave the DB service on loopback. With
+   rootless Docker owned by your login, set `FUNDPILOT_UID=0` and
+   `FUNDPILOT_GID=0` to map the container user to your host login, and use an
+   Engine version that supports sharing the host network namespace.
+3. In the mapper checkout, create its runtime directories and reuse the token
+   from step 2. A public-document-only export can run without the DB service.
 
    ```sh
    mkdir -p imports migration-data downloads migration-output
@@ -17,20 +39,43 @@ the same migration registry. The original Burbot database is unnecessary.
    export FUNDPILOT_UID="$(id -u)" FUNDPILOT_GID="$(id -g)"
    ```
 
-3. Use your existing authenticated `.auth/fundpilot.json`, or save a fresh
+4. Use your existing authenticated `.auth/fundpilot.json`, or save a fresh
    Playwright session.
-4. Build and review the plan.
+5. Build and review the plan.
 
    ```sh
    docker compose build
-   docker compose run --rm mapper --input /input/burbot-portable.json --mode plan
+   docker compose run --rm mapper --input /input/my-import.json --mode plan
    ```
 
 The container selects the file automatically when exactly one supported Portable
 v1 JSON is in `imports/`. Use the actual filename with `--input` for several
 exports. Use `FUNDPILOT_URL` to select an alternate FundPilot origin and
 `--namespace NAME` to keep different Burbot workspaces distinct. Use the same
-namespace for subsequent exports of a workspace.
+namespace for subsequent exports of a workspace. AI Import v1 goes through
+Burbot's canonical import and evidence review first. It can describe partial
+updates whose omitted values depend on review and the existing workspace.
+Approve the intended records in Burbot and export them as Portable v1 before
+running the mapper.
+
+### Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BURBOT_MAPPER_TOKEN` | Unset | Shared 32–256 character URL-safe bearer token. Set the same value on the DB service and mapper. |
+| `BURBOT_MAPPER_URL` | `http://127.0.0.1:8765` | Loopback Burbot DB origin. `--file-origin` sets the same option for a single run. |
+| `FUNDPILOT_URL` | `https://fundpilot.pl` | Target origin. Select an isolated FundPilot instance for fixture runs. |
+| `FUNDPILOT_UID`, `FUNDPILOT_GID` | `1000`, `1000` | Host user and group that own the input, session and output mounts. |
+| `MAPPER_DOWNLOAD_MAX_MIB` | `100` | Verified source download and cache limit, from 1 to 100 MiB. |
+| `MAPPER_FILE_TIMEOUT_MS` | `30000` | Timeout per transfer attempt, from 250 to 300000 ms. |
+| `FUNDPILOT_UPLOAD_MAX_MIB` | `25` | Conservative upload ceiling because the recorded UI does not disclose an authoritative maximum. Use 1–25 MiB on `fundpilot.pl`. An isolated instance can use up to 100 MiB if its limit has been verified. The mapper also checks the upload control's accepted file types. |
+
+Burbot serves `GET /api/mapper/health`, `GET` and `HEAD /api/mapper/files/{fileId}`,
+and the read-only, scoped `POST /api/mapper/dependencies` operation. It returns
+only named file UUIDs or specific linked parent identities. The mapper sends
+the token exclusively to this configured loopback origin. The [Burbot mapper
+API contract](https://github.com/reterrr/extension/blob/main/docs/mapper-api.md)
+describes the request and response fields.
 
 ### Review links in terminal output
 
@@ -41,9 +86,10 @@ confirmed, the CLI labels the link as a **section** instead of pretending it
 is a record. Dependency-only failures are grouped by their root issue;
 normal `WAITING_FOR_PARENT` during `plan` is not treated as an error.
 
-Unsupported fields are listed with review links, and the complete details
-remain in `migration-output/conflicts.json`. This feature is read-only
-reporting: generating review links never changes FundPilot records.
+The terminal shows a bounded list of review links and original URLs of
+unavailable files. `migration-output/issues.json` contains the complete list,
+including an `unavailableFiles` array for automated review. The other reports
+retain the original values and the detailed reconciliation.
 
 ### Save or renew a session
 
@@ -67,12 +113,18 @@ Playwright reads the file from a read-only mount.
 ### Apply, verify and resume
 
 ```sh
-docker compose run --rm mapper --input /input/burbot-portable.json --mode apply
+docker compose run --rm mapper --input /input/burbot-portable.json --mode apply --confirm-production
 docker compose run --rm mapper --input /input/burbot-portable.json --mode verify
-docker compose run --rm mapper --input /input/burbot-portable.json --mode resume
+docker compose run --rm mapper --input /input/burbot-portable.json --mode resume --confirm-production
 ```
 
-`plan` and `verify` perform read-only FundPilot discovery. In `apply` and
+`plan` is the default. `plan` and `verify` perform read-only FundPilot discovery.
+`apply` and `resume` require `--confirm-production` on `fundpilot.pl`. The
+shipped smoke fixture and inputs marked `synthetic: true` or `fixture: true`
+are rejected on that domain even with confirmation. A namespace scopes the
+local registry. Use a separate FundPilot origin for testing.
+
+In `apply` and
 `resume`, a complete lookup must establish absence before creating an entity.
 The mapper can continue with eligible independent records and fills details on
 drafts it created. Conflicts on pre-existing records appear in the report for
@@ -89,35 +141,43 @@ blocked for manual review. A changed input under an existing identity appears
 as `UPDATE_AVAILABLE`. The current workflow stops at saved drafts.
 
 On completion, the mapper prints counts and writes `summary.json`, `plan.json`,
-`conflicts.json`, `reconciliation.json`, `execution.json` and
-`verification.json` under `migration-output/`. Review `conflicts.json` for
+`conflicts.json`, `reconciliation.json`, `execution.json`,
+`verification.json` and `issues.json` under `migration-output/`. Review `issues.json` for
 missing dependencies and source fields retained without a target equivalent.
 The Portable source records and citation snapshots are in the local plan for
 audit. Keep the report directory private. An exit code of 1 means the run
 could not start or complete. Code 2 means at least one operation failed, or
 verification found a blocked, ambiguous or different record.
 
-### Recover physical files
+### Document resolution
 
-The JSON contains URLs and evidence snapshots. It may omit the actual document
-bytes. If a link is unavailable, put the original files in `imports/files/`
-and run with `--local-files /input/files`. The mapper matches a unique filename
-or a matching exported label with the file extension. It validates file format,
-size and any recorded file checksum. Uploads use a SHA-256 filename, which lets
-later lookups confirm the same verified upload within a target scope. Reports
-retain the original filename and labels. Subsequent runs report cache reuse
-when the same source identity and metadata match an intact local checksum.
+The mapper checks the content-addressed cache first when the export declares a
+SHA-256 or the registry has verified bytes for the same immutable Burbot upload
+UUID. It fetches SQLite-backed files from the local service and downloads public
+HTTP(S) attachments directly. Unpinned public URLs are fetched again on a new run
+so changed documents can be detected. The mapper streams at most two transfers
+in parallel and validates size, format and available checksums before promoting
+completed downloads into `downloads/`.
 
-When the Burbot file service is already running on your machine, you can
-explicitly map the recorded loopback file URL to a reachable service with the following command.
+An optional `--local-files /input/files` recovery directory accepts an exact
+original filename only when its bytes match a declared or previously verified
+SHA-256 for that source. Authenticated external URLs appear in the report for
+review in the authorized browser. The mapper has no Firefox session bridge. A
+`WITHOUT_OPERATOR_TEMPLATE` requirement stays logical and only uses files that
+the source explicitly links as evidence.
 
-```sh
-docker compose run --rm mapper --mode apply --file-origin http://host.docker.internal:8765
+Example from a read-only review of the ownership case represented in the fixture
+
+```text
+BURBOT → FUNDPILOT MIGRATION
+
+Input my-import.json | plan | 3 objects | 11 operations
+Files  Burbot SQLite 1 | Remote URLs 0 | Cache 0 | Local recovery 0 | Requiring review 0
+
+- AMBIGUOUS OPERATOR_PROJECT grant-r16
+  AMBIGUOUS: Could not uniquely confirm the operator-specific project and its owning operator.
+  FundPilot record/candidate  https://fundpilot.pl/dashboard/funding/library?programId=27
 ```
-
-Download responses and local files are limited to 25 MiB. The mapper also
-checks FundPilot's accepted file types and verifies the uploaded identity from
-its saved file controls.
 
 ## Scope of target mappings
 
@@ -129,9 +189,14 @@ its saved file controls.
 | Files and requirements | Physical uploads, shown file metadata, linked original/source files, and no-template requirements with classification, condition, delivery stage, responsibility, signatures, evidence and source details. Controls that do not expose saved upload classification are flagged for verification. |
 | Shared projects and project-wide terms | A shared identity requires explicit membership evidence in the UI. The recordings provide no safe shared-project creation action or project-wide conditions form. These values and relationships remain in the reports. |
 
-An export with omitted relationships is treated as partial when a required
-dependency is missing. Portable v1 carries no marker that guarantees an export
-contains the entire workspace.
+An omitted parent can be recovered when the input still explicitly references it
+and includes a workspace revision and fingerprint that match the running DB
+service. Recovery uses parent identity fields, operator links and service
+options; it never replaces business values supplied in the JSON. Legacy exports
+without the receipt still resolve their included records and referenced files.
+If an older or exact-selection export lacks a verifiable relationship, re-export
+the selection with its dependencies. The mapper never enumerates the workspace
+to infer a migration scope.
 
 ## Tests
 

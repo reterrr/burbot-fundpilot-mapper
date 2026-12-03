@@ -23,6 +23,7 @@ function semanticInput(operation, fields, artifact) {
 function parentContext(operation, attempts, operations) {
   const deps = operation.dependencies.map((id) => ({
     ...attempts.get(id), operation: operations.get(id), id,
+    ...(attempts.get(id)?.status === "UPDATE_AVAILABLE" && { target: undefined }),
   }));
   const ofType = (...types) => deps.find(({ operation }) => types.includes(operation.entityType));
   const round = ofType("RECRUITMENT", "RECRUITMENT_CONDITIONS");
@@ -53,9 +54,10 @@ function aliases(op, context) {
   return keys;
 }
 
-export async function migrate({ plan, remote, registry, files, mode }) {
+export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity }) {
   if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, apply, resume or verify.");
   const operationIndex = new Map(plan.operations.map((operation) => [operation.id, operation]));
+  const recoveredKeys = new Set((plan.recoveredDependencies ?? []).map(({ key }) => key));
   const mappings = new Map(plan.operations.map((operation) => [operation.id, mapOperation(operation, operationIndex)]));
   const duplicates = new Map();
   for (const operation of plan.operations) {
@@ -74,17 +76,50 @@ export async function migrate({ plan, remote, registry, files, mode }) {
   const artifacts = new Map();
   const preflight = new Map();
   const execution = new Map();
+  const fileOperations = plan.operations.filter(({ entityType }) => entityType === "PHYSICAL_FILE");
+  let nextFile = 0;
+  await Promise.all(Array.from({ length: Math.min(2, fileOperations.length) }, async () => {
+    while (nextFile < fileOperations.length) {
+      const operation = fileOperations[nextFile++];
+      const { id, payload, blockingConflicts } = operation;
+      const identity = semanticInput(operation, mappings.get(id).fields);
+      try {
+        const invalid = blockingConflicts.find(({ code }) => ["DUPLICATE_SOURCE_ID", "INVALID_SOURCE_IDENTITY", "MISSING_REFERENCE", "INVALID_FILE_URL"].includes(code));
+        if (invalid) throw new MigrationError(invalid.code, invalid.message);
+        const previous = registry.get(aliasesFor(operation))?.fileArtifact;
+        const cachedDigest = previous?.identity === identity ? previous.sha256 : undefined;
+        artifacts.set(id, { identity, asset: await files.prepare(payload, { cachedDigest }) });
+      } catch (error) {
+        artifacts.set(id, { identity, problem: diagnostic(error, "The file could not be downloaded or verified.") });
+      }
+    }
+  }));
+  const requiredFiles = new Map();
+  for (const operation of plan.operations) {
+    if (operation.entityType !== "DOCUMENT_REQUIREMENT" || operation.payload.fulfillmentMode !== "OPERATOR_TEMPLATE") continue;
+    const original = operation.dependencies.find((id) => operationIndex.get(id)?.entityType === "PHYSICAL_FILE" &&
+      operationIndex.get(id).sourceRowKey === operation.payload.originalFileSourceId);
+    const prepared = artifacts.get(original);
+    const blocker = !original ? operation.id : prepared?.problem || prepared?.asset?.bytes > uploadLimit ||
+      mappings.get(original).blocking.length ? original : null;
+    if (blocker) {
+      const dependencies = requiredFiles.get(operation.sourceObjectId) ?? new Set();
+      dependencies.add(blocker);
+      requiredFiles.set(operation.sourceObjectId, dependencies);
+    }
+  }
 
   async function process(operation, attempts, write) {
     const { id, entityType, payload: source } = operation;
+    const identityOnly = entityType === "OPERATOR" ? source.sourceObjectIds.every((key) => recoveredKeys.has(key)) :
+      entityType === "OPERATOR_PROJECT" && recoveredKeys.has(operation.sourceObjectId);
     const { fields, blocking, unsupported } = mappings.get(id);
     const context = parentContext(operation, attempts, operationIndex);
     const keys = aliases(operation, context);
     let entry;
     let input;
     let actual;
-    let asset;
-    let fileIdentity;
+    const { asset, identity: fileIdentity, problem: fileProblem } = artifacts.get(id) ?? {};
     let wrote = false;
 
     const record = (status, properties = {}) => {
@@ -102,36 +137,40 @@ export async function migrate({ plan, remote, registry, files, mode }) {
         ...properties,
       });
     };
-    const done = (status, { problems = [], target, differences, fileStatus } = {}) => ({
-      id, entityType, status, target,
+    const done = (status, { problems = [], target, differences, fileStatus = asset ? "READY" : undefined } = {}) => ({
+      id, entityType, status, target, sourceObjectId: operation.sourceObjectId, sourceRowKey: operation.sourceRowKey,
       lookup: actual && { status: actual.status, candidates: actual.candidates },
       fieldDifferences: differences, problems, unsupported: [...unsupported, ...(actual?.unsupported ?? [])], fileStatus,
-      ...(asset && { file: { sha256: asset.sha256, bytes: asset.bytes, cached: Boolean(asset.cached) } }), wrote,
+      ...(entityType === "PHYSICAL_FILE" && { file: { name: source.name, originalUrl: source.url,
+        ...(asset && { sha256: asset.sha256, bytes: asset.bytes, via: asset.via, cached: Boolean(asset.cached) }) } }), wrote,
     });
+    const required = requiredFiles.get(operation.sourceObjectId);
+    const documentBlock = () => {
+      const problem = { ...issue("BLOCKED_DEPENDENCY", "A required operator template must be available before this draft can be written."),
+        dependencies: [...required] };
+      record("BLOCKED", { error: problem });
+      return done("BLOCKED", { problems: [problem] });
+    };
+    const sizeBlock = () => {
+      const problem = issue("TARGET_UPLOAD_SIZE_LIMIT", "The verified file exceeds the configured FundPilot upload limit of " + uploadLimit + " bytes.");
+      record("BLOCKED", { error: problem });
+      return done("BLOCKED", { problems: [problem], fileStatus: "UPLOAD_LIMIT" });
+    };
     try {
       entry = registry.get(keys);
       const local = [...operation.blockingConflicts, ...blocking];
+      if (fileProblem) {
+        record("BLOCKED", { error: fileProblem });
+        return done("BLOCKED", { fileStatus: "UNAVAILABLE", problems: [fileProblem, ...local] });
+      }
       if (local.length) {
         record("BLOCKED", { error: local[0] });
         return done("BLOCKED", { problems: local });
       }
-      if (entityType === "PHYSICAL_FILE") {
-        fileIdentity = semanticInput(operation, fields);
-        const cachedDigest = entry?.fileArtifact?.identity === fileIdentity ? entry.fileArtifact.sha256 : undefined;
-        if (!artifacts.has(id)) {
-          artifacts.set(id, Promise.resolve().then(() => files.prepare(source, { cachedDigest })));
-        }
-        try {
-          asset = await artifacts.get(id);
-        } catch (error) {
-          const problem = diagnostic(error, "The file could not be downloaded or verified.");
-          record("BLOCKED", { error: problem });
-          return done("BLOCKED", { fileStatus: "UNAVAILABLE", problems: [problem] });
-        }
-      }
       input = semanticInput(operation, fields, asset);
       const missing = context.parents.filter(({ target }) => !target);
       if (missing.length) {
+        if (asset?.bytes > uploadLimit) return sizeBlock();
         const deferred = missing.every(({ status }) => status === "NEW" || status === "WAITING");
         const status = deferred && mode !== "verify" ? "WAITING" : "BLOCKED";
         const problem = { ...issue(deferred ? "WAITING_FOR_PARENT" : "BLOCKED_DEPENDENCY",
@@ -163,6 +202,7 @@ export async function migrate({ plan, remote, registry, files, mode }) {
       if (!outcomes.has(actual?.status)) throw new MigrationError("INVALID_LOOKUP", "FundPilot returned an unknown discovery result.");
 
       async function mutate(lookup) {
+        if (required?.size) return documentBlock();
         const isFoundation = topLevel.has(entityType);
         const permitted = isFoundation || context.owner?.owned === true;
         if (!permitted || lookup.canWrite === false) {
@@ -198,14 +238,14 @@ export async function migrate({ plan, remote, registry, files, mode }) {
             Boolean(entry?.pending && (entry.target?.id === actual.target?.id || actual.recoveredByPending))
             || (!topLevel.has(entityType) && context.owner?.owned === true),
         };
-        if ((entry?.target?.id && entry.target.id !== target.id) ||
+        if ((entry?.target?.id && (entry.target.id !== target.id || entry.target.scope !== target.scope)) ||
             registry.targetClaimed(target, entityType, entry)) {
           const problem = issue("TARGET_ALREADY_CLAIMED", "The target record is mapped to a different source identity.");
           record("AMBIGUOUS", { error: problem });
           return done("AMBIGUOUS", { problems: [problem] });
         }
         const differences = actual.differences ?? [];
-        const changedInput = (entry?.baselineFingerprint && entry.baselineFingerprint !== input)
+        const changedInput = (!identityOnly && entry?.baselineFingerprint && entry.baselineFingerprint !== input)
           || (entry?.pending && entry.pending.fingerprint !== input);
         if (changedInput || differences.length) {
           // A new draft may need its project link completed after interruption.
@@ -220,7 +260,8 @@ export async function migrate({ plan, remote, registry, files, mode }) {
         const pending = entry?.pending?.fingerprint === input;
         const status = mode === "verify" ? "VERIFIED" : pending ? "CREATED" : entry?.target ? "UNCHANGED" : "EXISTS";
         record(status, { target, lastVerifiedAt: now(), pending: null,
-          baselineFingerprint: input, ...(pending && target.owned && { lastAppliedFingerprint: input }),
+          baselineFingerprint: identityOnly ? entry?.baselineFingerprint ?? input : input,
+          ...(pending && target.owned && { lastAppliedFingerprint: input }),
         });
         return done(status, { target, fileStatus: asset ? "CONFIRMED" : undefined });
       }
@@ -243,6 +284,8 @@ export async function migrate({ plan, remote, registry, files, mode }) {
         record("BLOCKED", { error: problem });
         return done("BLOCKED", { problems: [problem] });
       }
+      if (asset?.bytes > uploadLimit) return sizeBlock();
+      if (required?.size && (entityType === "RECRUITMENT" || entityType === "OPERATOR_PROJECT")) return documentBlock();
       if (mode === "verify") {
         const problem = issue("TARGET_MISSING", "No matching FundPilot record was found in the complete lookup.");
         record("FAILED", { error: problem });
@@ -269,14 +312,17 @@ export async function migrate({ plan, remote, registry, files, mode }) {
   for (const operation of plan.operations) preflight.set(operation.id, await process(operation, preflight, false));
   const apply = mode === "apply" || mode === "resume";
   if (apply) {
+    remote.beginWrites?.();
     for (const operation of plan.operations) {
       const review = preflight.get(operation.id);
-      if (["FAILED", "AMBIGUOUS", "BLOCKED"].includes(review.status)) {
+      const newlyResolved = review.problems.length > 0 && review.problems.every((problem) =>
+        problem.code === "BLOCKED_DEPENDENCY" && problem.dependencies?.length &&
+        problem.dependencies.every((id) => execution.get(id)?.target && execution.get(id).status !== "UPDATE_AVAILABLE"));
+      if (["EXISTS", "UNCHANGED", "CREATED"].includes(review.status) ||
+          ["FAILED", "AMBIGUOUS", "BLOCKED"].includes(review.status) && !newlyResolved) {
         execution.set(operation.id, review);
       } else {
-        const result = await process(operation, execution, true);
-        execution.set(operation.id, result.status === "UNCHANGED" &&
-          ["CREATED", "EXISTS"].includes(review.status) ? { ...result, status: review.status } : result);
+        execution.set(operation.id, await process(operation, execution, true));
       }
     }
   }
@@ -284,15 +330,26 @@ export async function migrate({ plan, remote, registry, files, mode }) {
   const counts = Object.fromEntries(["NEW", "EXISTS", "CREATED", "UNCHANGED", "UPDATE_AVAILABLE",
     "AMBIGUOUS", "BLOCKED", "WAITING", "FAILED", "VERIFIED"].map((status) =>
     [status, results.filter((result) => result.status === status).length]));
-  const retainedServices = (plan.serviceCategories ?? []).filter(({ key }) =>
-    !plan.operations.some((operation) => operation.entityType === "FUNDING_VARIANT" &&
-      operation.payload.serviceCategoryId === key));
+  const usedServices = new Set(plan.operations.filter(({ entityType }) => entityType === "FUNDING_VARIANT")
+    .map(({ payload }) => payload.serviceCategoryId));
+  const retainedServices = (plan.serviceCategories ?? []).filter(({ key }) => !usedServices.has(key));
+  const fileCounts = { BURBOT_SQLITE: 0, REMOTE_URL: 0, CACHE: 0, LOCAL_RECOVERY: 0 };
+  const entities = {};
+  const fileIssues = [];
+  for (const result of results) {
+    if (topLevel.has(result.entityType)) {
+      const entity = entities[result.entityType] ??= {};
+      entity[result.status] = (entity[result.status] ?? 0) + 1;
+    }
+    if (Object.hasOwn(fileCounts, result.file?.via)) fileCounts[result.file.via]++;
+    if (["UNAVAILABLE", "UNCONFIRMED", "UPLOAD_LIMIT"].includes(result.fileStatus)) fileIssues.push(result);
+  }
   const summary = {
     version: 1, mode, source: plan.source, operations: results.length,
     totalBurbotEntities: plan.provenance?.objects.length ?? null,
     counts, existingFound: results.filter((r) => r.target && r.status !== "CREATED").length,
     verified: results.filter((r) => ["VERIFIED", "CREATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,
-    fileFailures: results.filter((r) => ["UNAVAILABLE", "UNCONFIRMED"].includes(r.fileStatus)).length,
+    entities, fileCounts, fileFailures: fileIssues.length,
     missingReferences: plan.missingReferences.length,
     unsupportedFields: (plan.retainedFields?.length ?? 0) + retainedServices.length
       + results.reduce((sum, r) => sum + r.unsupported.length, 0),
@@ -311,6 +368,9 @@ export async function migrate({ plan, remote, registry, files, mode }) {
       id: r.id, status: r.status, target: r.target, differences: r.fieldDifferences ?? [],
       problems: r.problems, unsupported: r.unsupported, file: r.file,
     })),
+    "issues.json": { version: 1, source: plan.source, unavailableFiles: fileIssues,
+      sourceIssues: plan.blockingIssues, operations: results.filter((row) => row.problems.length || row.unsupported.length),
+      unmapped: plan.retainedFields ?? [], retainedServices },
   };
 }
 

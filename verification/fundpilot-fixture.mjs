@@ -46,7 +46,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
   const state = {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
-    loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false,
+    loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false, showProjectCreateControl: false,
   };
   let nextId = 700;
   const newId = () => String(++nextId);
@@ -285,9 +285,14 @@ globalThis.readDetails=()=>{
     }
     if (url.pathname === library) {
       if (state.projectFailure) return send("Service unavailable", 503);
-      return send(choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) +
+      const selected = state.projects.find((project) => project.id === url.searchParams.get("programId"));
+      const evidence = selected?.verifiedOperatorId ? '<section role="region" aria-label="Projekt operatora">' +
+        '<a href="' + operatorPath(selected.verifiedOperatorId) + '">Potwierdzony operator</a></section>' : "";
+      const ownerChoice = choice("operatorId", "Operator finansujący", state.showProjectCreateControl ? "140" : "", operatorOptions());
+      return send(choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) + evidence +
         '<button onclick="this.nextElementSibling.hidden=false">Dodaj projekt operatora</button>' +
-        '<form hidden data-write="project">' + choice("operatorId", "Operator finansujący", "", operatorOptions()) +
+        '<form ' + (state.showProjectCreateControl ? "" : "hidden ") + 'data-write="project">' +
+        (state.showProjectCreateControl ? ownerChoice.replace("<select ", "<select disabled ") : ownerChoice) +
         field("name", "Nazwa projektu operatora") + '<button>Dodaj projekt</button></form>');
     }
     if (url.pathname === admin + "/rounds/new") {

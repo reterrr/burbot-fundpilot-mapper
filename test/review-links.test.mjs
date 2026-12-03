@@ -32,7 +32,7 @@ test("prints confirmed candidate URL and folds blocked descendants under their r
   const formatted = formatMigrationReview(reports, { baseUrl });
   assert.match(formatted, /Review required \(1 direct issue\(s\), 2 blocked dependent operation\(s\)\)/u);
   assert.match(formatted, /https:\/\/fundpilot\.pl\/dashboard\/funding\/library\?programId=27/u);
-  assert.match(formatted, /2 BLOCKED dependent operation\(s\) — root: operator_project:grant-r16:arleg-fixture/u);
+  assert.match(formatted, /2 BLOCKED dependent operation\(s\), root operator_project:grant-r16:arleg-fixture/u);
   assert.match(formatted, /Unmapped\/unsupported values \(1 total/u);
 });
 
@@ -44,7 +44,7 @@ test("never prints a candidate URL outside the configured dashboard", () => {
   }] };
   const formatted = formatMigrationReview(report, { baseUrl });
   assert.doesNotMatch(formatted, /malicious\.example/u);
-  assert.match(formatted, /FundPilot section \(not a confirmed record\): https:\/\/fundpilot\.pl\/dashboard\/funding\/library/u);
+  assert.match(formatted, /FundPilot section  https:\/\/fundpilot\.pl\/dashboard\/funding\/library/u);
 });
 
 test("does not label normal plan WAITING operations as failures", () => {
@@ -82,4 +82,20 @@ test("read-only plan reports links from reconciliation, not empty execution", ()
   const formatted = formatMigrationReview(reports, { baseUrl });
   assert.match(formatted, /programId=27/u);
   assert.match(formatted, /AMBIGUOUS/u);
+});
+
+test("prints original URLs and bounds direct issue, file and root-cause output", () => {
+  const rows = Array.from({ length: 1_000 }, (_, i) => [{
+    id: `file:${i}`, sourceObjectId: `round:${i}`, entityType: "PHYSICAL_FILE", status: "BLOCKED",
+    fileStatus: "UNAVAILABLE", file: { name: "formularz.pdf", originalUrl: `https://operator.test/files/${i}` },
+    problems: [{ code: "FILE_AUTH_REQUIRED", message: "The file server returned HTTP 403." }],
+  }, {
+    id: `condition:${i}`, entityType: "DOCUMENT_REQUIREMENT", status: "BLOCKED",
+    problems: [{ code: "BLOCKED_DEPENDENCY", dependencies: [`file:${i}`] }],
+  }]).flat();
+  const formatted = formatMigrationReview({ "reconciliation.json": rows }, { baseUrl, limit: 5 });
+  assert.match(formatted, /HTTP 403/u);
+  assert.match(formatted, /Original URL  https:\/\/operator\.test\/files\/0/u);
+  assert.match(formatted, /995 more dependency roots in issues\.json/u);
+  assert.ok(formatted.split("\n").length < 40);
 });

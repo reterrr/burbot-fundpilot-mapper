@@ -1,10 +1,12 @@
+import { webUrl } from "./support.mjs";
+
 // Report actionable UI links without making extra remote requests or inventing object URLs.
 // Only links to the configured FundPilot dashboard are trusted as target links.
 const problems = new Set(["AMBIGUOUS", "BLOCKED", "FAILED", "UPDATE_AVAILABLE"]);
 const genericPaths = {
   OPERATOR: "/dashboard/admin/funding?view=institutions",
   OPERATOR_PROJECT: "/dashboard/funding/library",
-  SHARED_PROJECT: "/dashboard/funding/library",
+  SHARED_PROJECT_RELATIONSHIP: "/dashboard/funding/library",
   RECRUITMENT: "/dashboard/admin/funding",
   RECRUITMENT_CONDITIONS: "/dashboard/admin/funding",
   FUNDING_VARIANT: "/dashboard/admin/funding",
@@ -14,13 +16,9 @@ const genericPaths = {
 };
 
 function trustedTarget(url, baseUrl) {
-  try {
-    const target = new URL(url);
-    const origin = new URL(baseUrl).origin;
-    return target.origin === origin && target.pathname.startsWith("/dashboard/") ? target.href : null;
-  } catch {
-    return null;
-  }
+  const target = webUrl(url);
+  const origin = webUrl(baseUrl)?.origin;
+  return target?.origin === origin && target?.pathname.startsWith("/dashboard/") ? target.href : null;
 }
 
 function reviewLinks(row, baseUrl) {
@@ -32,19 +30,23 @@ function reviewLinks(row, baseUrl) {
   const path = genericPaths[row.entityType];
   if (!path) return [];
   try {
-    return [{ label: "FundPilot section (not a confirmed record)", url: new URL(path, baseUrl).href }];
+    return [{ label: "FundPilot section", url: new URL(path, baseUrl).href }];
   } catch {
     return [];
   }
 }
 
-function dependencyRoots(id, byId, seen = new Set()) {
-  if (seen.has(id)) return [id];
-  seen.add(id);
+function dependencyRoots(id, byId, cache, visiting = new Set()) {
+  if (cache.has(id)) return cache.get(id);
+  if (visiting.has(id)) return [id];
+  visiting.add(id);
   const row = byId.get(id);
   const dependency = row?.problems?.find((p) => p.code === "BLOCKED_DEPENDENCY");
-  if (!dependency?.dependencies?.length) return [id];
-  return [...new Set(dependency.dependencies.flatMap((parentId) => dependencyRoots(parentId, byId, new Set(seen))))];
+  const roots = dependency?.dependencies?.length
+    ? [...new Set(dependency.dependencies.flatMap((parentId) => dependencyRoots(parentId, byId, cache, visiting)))] : [id];
+  visiting.delete(id);
+  cache.set(id, roots);
+  return roots;
 }
 
 function problemText(row) {
@@ -58,30 +60,44 @@ export function formatMigrationReview(reports, { baseUrl, limit = 30 } = {}) {
   const executed = reports["execution.json"] ?? [];
   const rows = executed.length ? executed : (reports["reconciliation.json"] ?? []);
   const byId = new Map(rows.map((row) => [row.id, row]));
-  const direct = rows.filter((row) => problems.has(row.status) &&
-    !row.problems?.some((problem) => problem.code === "BLOCKED_DEPENDENCY"));
-  const dependent = rows.filter((row) => row.status === "BLOCKED" &&
-    row.problems?.some((problem) => problem.code === "BLOCKED_DEPENDENCY"));
+  const isDependent = (row) => row.status === "BLOCKED" && row.problems?.length &&
+    row.problems.every((problem) => problem.code === "BLOCKED_DEPENDENCY");
+  const direct = rows.filter((row) => problems.has(row.status) && !isDependent(row));
+  const dependent = rows.filter(isDependent);
+  const isFileReview = (row) => ["UNAVAILABLE", "UNCONFIRMED", "UPLOAD_LIMIT"].includes(row.fileStatus);
+  const fileReviews = direct.filter(isFileReview);
+  const otherReviews = direct.filter((row) => !isFileReview(row));
+  const safe = (value) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/gu, " ").slice(0, 360);
+  const linksFor = (row) => reviewLinks(row, baseUrl).slice(0, 4);
+  const sourceIssue = (row) => row.sourceObjectId ?? row.id;
   const parts = [];
   if (direct.length || dependent.length) {
     parts.push("\nReview required (" + direct.length + " direct issue(s), " + dependent.length +
       " blocked dependent operation(s)):");
-    for (const row of direct.slice(0, limit)) {
-      parts.push("- " + row.status + " " + row.entityType + " " + row.id);
-      parts.push("  " + problemText(row));
-      for (const link of reviewLinks(row, baseUrl)) parts.push("  " + link.label + ": " + link.url);
+    // Reserve room for both identity issues and unavailable files on a large run.
+    const fileCount = Math.min(fileReviews.length, Math.max(Math.floor(limit / 2), limit - otherReviews.length));
+    const selected = [...otherReviews.slice(0, limit - fileCount), ...fileReviews.slice(0, fileCount)];
+    for (const row of selected) {
+      parts.push("- " + row.status + " " + row.entityType + " " + safe(sourceIssue(row)));
+      if (row.file?.name) parts.push("  File  " + safe(row.file.name));
+      parts.push("  " + safe(problemText(row)));
+      const source = webUrl(row.file?.originalUrl);
+      if (source) parts.push("  Original URL  " + source.href);
+      for (const link of linksFor(row)) parts.push("  " + link.label + "  " + link.url);
     }
-    if (direct.length > limit) parts.push("  ... " + (direct.length - limit) + " more direct issues in reports.");
+    if (direct.length > selected.length) parts.push("  … " + (direct.length - selected.length) + " more direct issues in issues.json.");
     if (dependent.length) {
       const byCause = new Map();
+      const rootsById = new Map();
       for (const row of dependent) {
-        const roots = dependencyRoots(row.id, byId).filter((id) => id !== row.id);
-        const key = roots.sort().join(", ") || "unresolved dependencies";
-        byCause.set(key, (byCause.get(key) ?? 0) + 1);
+        const roots = dependencyRoots(row.id, byId, rootsById).filter((id) => id !== row.id);
+        for (const key of roots.length ? roots : ["unresolved dependencies"]) byCause.set(key, (byCause.get(key) ?? 0) + 1);
       }
-      for (const [cause, count] of byCause) {
-        parts.push("- " + count + " BLOCKED dependent operation(s) — root: " + cause);
+      const groups = [...byCause].sort((a, b) => b[1] - a[1]);
+      for (const [cause, count] of groups.slice(0, limit)) {
+        parts.push("- " + count + " BLOCKED dependent operation(s), root " + safe(cause));
       }
+      if (groups.length > limit) parts.push("  … " + (groups.length - limit) + " more dependency roots in issues.json.");
     }
   }
 
@@ -92,13 +108,13 @@ export function formatMigrationReview(reports, { baseUrl, limit = 30 } = {}) {
       " total; inspect conflicts.json before applying):");
     for (const row of withUnsupported.slice(0, limit)) {
       const fields = [...new Set(row.unsupported.map((entry) => entry.field ?? entry.code))];
-      parts.push("- " + row.entityType + " " + row.id + ": " + fields.join(", "));
-      for (const link of reviewLinks(row, baseUrl)) parts.push("  " + link.label + ": " + link.url);
+      parts.push("- " + row.entityType + " " + safe(sourceIssue(row)) + "  " + safe(fields.join(", ")));
+      for (const link of linksFor(row)) parts.push("  " + link.label + "  " + link.url);
     }
     if (withUnsupported.length > limit) parts.push("  ... more in conflicts.json.");
     const services = reports["conflicts.json"]?.retainedServices ?? [];
     if (services.length) {
-      const labels = services.slice(0, limit).map((service) => service.label ?? service.key);
+      const labels = services.slice(0, limit).map((service) => safe(service.label ?? service.key));
       parts.push("- Service categories retained without a direct target mapping: " + labels.join(", ") +
         (services.length > limit ? " (+more in conflicts.json)" : ""));
     }

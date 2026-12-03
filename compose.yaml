@@ -4,11 +4,19 @@ services:
       context: ${MAPPER_BUILD_CONTEXT:-.}
     init: true
     shm_size: 512m
+    network_mode: host
     user: "${FUNDPILOT_UID:-1000}:${FUNDPILOT_GID:-1000}"
     environment:
       FUNDPILOT_URL: ${FUNDPILOT_URL:-https://fundpilot.pl}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      FUNDPILOT_UPLOAD_MAX_MIB: ${FUNDPILOT_UPLOAD_MAX_MIB:-25}
+      BURBOT_MAPPER_URL: ${BURBOT_MAPPER_URL:-http://127.0.0.1:8765}
+      BURBOT_MAPPER_TOKEN: ${BURBOT_MAPPER_TOKEN:-}
+      MAPPER_DOWNLOAD_MAX_MIB: ${MAPPER_DOWNLOAD_MAX_MIB:-100}
+      MAPPER_FILE_TIMEOUT_MS: ${MAPPER_FILE_TIMEOUT_MS:-30000}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./imports:/input:ro
       - ./.auth:/app/.auth:ro
