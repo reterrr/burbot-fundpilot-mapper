@@ -40,13 +40,13 @@ async function fixture(t) {
           "-p", "fundpilot-mapper-ci", "run", "--rm", "--no-build", "mapper",
           "--mode", mode, "--local-files", "/input/files",
           ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])],
-        { cwd, env: { ...process.env, FUNDPILOT_URL: baseUrl } });
+        { cwd, signal: t.signal, timeout: 85000, env: { ...process.env, FUNDPILOT_URL: baseUrl } });
       } else {
         await exec(process.execPath, ["src/mapper.mjs", "--mode", mode,
           "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
           "--data", join(directory, "migration-data"), "--out", join(directory, "migration-output"),
           "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
-          "--local-files", join(directory, "imports/files"), ...(explicit ? ["--input", file] : [])], { cwd });
+          "--local-files", join(directory, "imports/files"), ...(explicit ? ["--input", file] : [])], { cwd, signal: t.signal, timeout: 85000 });
       }
     } catch (error) {
       code = error.code;
@@ -56,7 +56,10 @@ async function fixture(t) {
       const path = join(directory, "migration-output", name + ".json");
       return JSON.parse(await readFile(path, "utf8"));
     };
-    assert.equal(code, expectedExit, stderr || JSON.stringify(await report("verification")));
+    if (code !== expectedExit) {
+      const details = await report("verification").catch(() => null);
+      assert.equal(code, expectedExit, [stderr, JSON.stringify(details)].filter(Boolean).join("\n"));
+    }
     return { summary: await report("summary"), execution: await report("execution"),
       verification: await report("verification"), reconciliation: await report("reconciliation") };
   }

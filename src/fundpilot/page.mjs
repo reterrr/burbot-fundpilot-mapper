@@ -117,7 +117,8 @@ const previousLabel = /^(?:poprzednia(?: strona)?|wstecz|previous(?: page)?|‹|
 
 async function rowSignature(rows) {
   return rows.evaluateAll((elements) => JSON.stringify(elements.map((row) =>
-    [row.getAttribute("aria-label"), row.getAttribute("data-round-id"), row.textContent.trim()])));
+    [row.getAttribute("aria-label"), row.getAttribute("data-round-id"),
+      [...row.querySelectorAll("a[href]")].map((link) => link.getAttribute("href")), row.textContent.trim()])));
 }
 
 export async function until(check, message, timeout = 12000) {

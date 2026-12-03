@@ -98,7 +98,8 @@ export class FundPilot {
       if (response.status() < 200 || response.status() >= 400) {
         throw new MigrationError("SAVE_REJECTED", "FundPilot did not accept the write. Review the saved draft and its checkpoint.");
       }
-      await response.finished();
+      // A fetch can trigger a document navigation that discards its response body.
+      // Confirmation comes from reopening the record after the accepted response.
       await settled(this.page);
     } finally {
       this.submitting = false;
