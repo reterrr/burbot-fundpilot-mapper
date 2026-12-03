@@ -1,4 +1,6 @@
 .auth/
+imports/
+migration-data/
 .idea/
 node_modules/
 .env

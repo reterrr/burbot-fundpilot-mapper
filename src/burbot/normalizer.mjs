@@ -394,12 +394,17 @@ function normalizeGeography(entry) {
     legacyValue: row.value ?? null,
     copiedFromProjectId: id(row.copiedFromProjectId),
     copiedFromGeographyId: id(row.copiedFromGeographyId),
+    sourceFields: structuredClone(row),
   };
 }
 
 export function normalizeBurbotState(input) {
   const state = validateBurbotState(input);
-  const issues = [];
+  return normalizeWorkspace(state, { version: state.version, revision: state.revision });
+}
+
+export function normalizeWorkspace(state, source, inputIssues = []) {
+  const issues = [...inputIssues];
   const objects = uniqueRows(state.objects, "objects", issues).map(({ row }) => row);
   const assignments = uniqueRows(state.operatorAssignments, "operatorAssignments", issues).map(
     (entry) => ({
@@ -507,7 +512,7 @@ export function normalizeBurbotState(input) {
     );
   }
   return {
-    source: { version: state.version, revision: state.revision },
+    source,
     ...operatorGroups(operators),
     projects,
     recruitments,
