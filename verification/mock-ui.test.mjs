@@ -201,3 +201,25 @@ test("resume attaches the confirmed draft to the correct project after an interr
   assert.equal(app.state.rounds[0].values.programId, app.state.projects[0].id);
   assert.equal((await app.run("verify")).summary.counts.VERIFIED, 4);
 });
+
+test("ignores global aria-current page markers but fails closed on unknown list pagination", {
+  timeout: 100_000,
+}, async (t) => {
+  const app = await fixture(t);
+  const batch = await input();
+  batch.objects = batch.objects.filter((object) => object.type === "operator");
+  await app.put(batch);
+  const plan = await app.run("plan");
+  assert.equal(plan.summary.counts.NEW, 1);
+  assert.equal(plan.summary.counts.FAILED, 0);
+  assert.equal(app.state.writes.length, 0);
+
+  // The fake list now advertises numbered pages, but has no known next-page
+  // action. The mapper must not conclude that the operator is absent.
+  app.state.opaqueOperatorPagination = true;
+  const incomplete = await app.run("plan", 2);
+  assert.equal(incomplete.summary.counts.FAILED, 1);
+  assert.equal(incomplete.reconciliation[0].lookup.status, "LOOKUP_FAILED");
+  assert.equal(incomplete.reconciliation[0].problems[0].code, "INCOMPLETE_LOOKUP");
+  assert.equal(app.state.writes.length, 0);
+});
