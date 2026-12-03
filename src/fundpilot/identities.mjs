@@ -93,10 +93,12 @@ export async function findExistingOperator(page, operator, {
     const pointers = await list();
     const matches = [];
     const exact = [];
+    const named = [];
     for (const pointer of pointers) {
       const target = await readOperator(page, pointer, origin);
       const signals = operatorSignals(operator, target.fields);
       const name = normalized(operator.name) === normalized(target.name);
+      if (name) named.push(target.id);
       const matchesIdentifier = signals.some(([a, b]) => a === b);
       const differentWebsite = comparableUrl(operator.website) && comparableUrl(target.fields.website)
         && comparableUrl(operator.website) !== comparableUrl(target.fields.website);
@@ -107,7 +109,8 @@ export async function findExistingOperator(page, operator, {
     }
     if (exact.length === 1 && (matches.length === 1 ||
         matches.every((m) => m.id === exact[0].id || normalized(m.name) !== normalized(operator.name)))) {
-      return found(exact[0], valuesDiffer(operator, exact[0].fields).filter((field) => field !== "nip"));
+      return found({ ...exact[0], nameUnique: named.length === 1 && named[0] === exact[0].id },
+        valuesDiffer(operator, exact[0].fields).filter((field) => field !== "nip"));
     }
     return matches.length ? ambiguous(matches,
       "Operator identity requires its name and a website or another recorded identifier.") : missing();
@@ -148,7 +151,7 @@ async function libraryEntries(page, origin) {
 }
 
 export async function findExistingOperatorProject(page, project, operatorId, {
-  origin = originOf(page), mapped, list = () => libraryEntries(page, origin),
+  origin = originOf(page), mapped, operator, list = () => libraryEntries(page, origin),
 } = {}) {
   return safeLookup(async () => {
     if (!numericId(operatorId)) return failed("PROJECT_OPERATOR_REQUIRED", "Resolve the FundPilot operator first.");
@@ -162,12 +165,16 @@ export async function findExistingOperatorProject(page, project, operatorId, {
       if (!sameName && !sameCode && id !== mapped?.id) continue;
       const pointer = projectPointer(origin, id);
       let scope = numericId(option.operatorId);
+      if (!scope && operator?.nameUnique && normalized(option.operatorName) === normalized(operator.name)) {
+        scope = operatorId;
+      }
       if (!scope) {
         await navigate(page, pointer.url, origin);
         const owner = labeled(page, "Operator finansujący");
         if (await visible(owner) === 1 && await owner.evaluate((el) => el.tagName) === "SELECT") {
           scope = numericId(await owner.inputValue());
         }
+        if (!scope) scope = await operatorFrom(page, page);
       }
       if (scope && scope !== operatorId && id !== mapped?.id) continue;
       const target = { ...pointer, scope: scope ?? "", operatorId: scope, name: option.label };
@@ -228,8 +235,11 @@ async function listRecruitments(page, origin) {
       await row.click();
       const panelId = await row.getAttribute("aria-controls");
       const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
-      const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true }).first();
-      await edit.waitFor();
+      const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
+      await edit.first().waitFor();
+      if (await edit.count() !== 1) {
+        throw new MigrationError("INCOMPLETE_LOOKUP", "More than one editor is visible for the selected recruitment.");
+      }
       const href = await edit.getAttribute("href");
       const relatedOperator = operatorId ?? await operatorFrom(panel, page);
       let pointer = roundPointer(page, href);

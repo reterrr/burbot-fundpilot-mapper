@@ -117,7 +117,7 @@ export class FundPilot {
       }
       if (operation.entityType === "OPERATOR_PROJECT") {
         return findExistingOperatorProject(page, { ...payload, code: operation.payload.code },
-          context.operator?.id, { origin, mapped });
+          context.operator?.id, { origin, mapped, operator: context.operator });
       }
       if (operation.entityType === "SHARED_PROJECT_RELATIONSHIP") {
         return findExistingSharedProject(page, payload, { origin, members: context.parents.map((p) => p.target.id) });

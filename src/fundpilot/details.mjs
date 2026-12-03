@@ -389,7 +389,9 @@ async function upload(page, scope, request, submit) {
       (pattern.endsWith("/*") && mime[extension]?.startsWith(pattern.slice(0, -1)));
   })) throw new MigrationError("UPLOAD_TYPE_REJECTED", "FundPilot does not accept this file type on this form.");
   await picker.setInputFiles(request.asset.path);
-  const queued = (prefix) => labeled(scope, new RegExp("^" + prefix + " " + request.asset.name.replace(".", "\\.") + "$", "iu"));
+  // FundPilot can shorten the filename in the accessible queue labels.
+  const queueKey = request.asset.name.slice(0, 20);
+  const queued = (prefix) => labeled(scope, new RegExp("^" + prefix + " " + queueKey, "iu"));
   const controls = { purpose: () => queued("Cel"), hasFields: () => queued("Pola") };
   await populate(scope, controls, request.payload);
   await submit(button(scope, "Wyślij kolejkę"));

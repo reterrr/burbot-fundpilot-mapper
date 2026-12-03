@@ -117,6 +117,8 @@ test("reuses exact existing scoped entities and rejects namesake or failed disco
   const app = await fixture(t);
   const batch = await input();
   const [round, op, project] = batch.objects;
+  app.state.expandRound = true;
+  app.state.hideOperatorEdit = true;
   round.financing = [];
   round.geography = [];
   round.files = [];

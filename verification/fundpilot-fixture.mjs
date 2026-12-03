@@ -46,7 +46,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
   const state = {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, loseOperatorResponse: false,
-    loseRoundResponse: false, expire: false,
+    loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false,
   };
   let nextId = 700;
   const newId = () => String(++nextId);
@@ -253,13 +253,19 @@ globalThis.readDetails=()=>{
           ? '<a href="' + admin + '?view=institutions&page=' + (offset + 1) + '">Następna strona</a>'
           : '<button disabled>Następna strona</button>') : "";
       return send(field("operator-search", "Szukaj operatorów") +
-        (rows.length ? '<table><tbody>' + rows.map((r) => '<tr><td>' + html(r.name) + '</td><td><a href="' +
+        (rows.length ? '<table><tbody>' + rows.map((r) => '<tr><td onclick="this.nextElementSibling.firstChild.hidden=false">' + html(r.name) +
+          '</td><td><a ' + (state.hideOperatorEdit ? 'hidden ' : '') + 'href="' +
           operatorPath(r.id) + '">Edytuj operatora ' + html(r.name) + '</a></td></tr>').join("") +
           '</tbody></table>' + pagination : '<p>Brak operatorów</p>'));
     }
     if (url.pathname === admin) {
       return send(field("round-search", "Szukaj naboru", "", "search") + (state.rounds.length ?
-        state.rounds.map((r) => '<button data-operator-id="' + r.operatorId + '" data-round-id="' + r.id +
+        state.rounds.map((r) => state.expandRound ?
+          '<button aria-controls="panel-' + r.id + '" onclick="this.nextElementSibling.hidden=false">' +
+          'Otwórz nabór ' + html(r.name) + '</button><div hidden id="panel-' + r.id + '">' +
+          '<a href="' + operatorPath(r.operatorId) + '">Operator</a><button onclick="location.href=\'' +
+          work(r.id) + '\'">Zmień warunki i źródła</button></div>' :
+          '<button data-operator-id="' + r.operatorId + '" data-round-id="' + r.id +
           '" aria-label="Otwórz nabór ' + html(r.name) + '">' + html(r.name) + '</button>').join("") :
         "<p>Brak naborów</p>"));
     }
