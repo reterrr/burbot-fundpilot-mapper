@@ -49,7 +49,8 @@ test("never prints a candidate URL outside the configured dashboard", () => {
 
 test("does not label normal plan WAITING operations as failures", () => {
   const reports = {
-    "execution.json": [{ id: "project:one", entityType: "OPERATOR_PROJECT", status: "WAITING",
+    "execution.json": [],
+    "reconciliation.json": [{ id: "project:one", entityType: "OPERATOR_PROJECT", status: "WAITING",
       problems: [{ code: "WAITING_FOR_PARENT" }], unsupported: [] }],
     "summary.json": { unsupportedFields: 0 },
   };
@@ -70,4 +71,15 @@ test("includes target and retained service category for unsupported fields", () 
   assert.match(formatted, /nip/u);
   assert.match(formatted, /operators\/140/u);
   assert.match(formatted, /Doradztwo/u);
+});
+
+test("read-only plan reports links from reconciliation, not empty execution", () => {
+  const reports = {
+    "execution.json": [],
+    "reconciliation.json": [operatorProject],
+    "summary.json": { unsupportedFields: 0 },
+  };
+  const formatted = formatMigrationReview(reports, { baseUrl });
+  assert.match(formatted, /programId=27/u);
+  assert.match(formatted, /AMBIGUOUS/u);
 });
