@@ -3,16 +3,17 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Playwright browser agent for FundPilot form discovery and automation.",
+  "description": "Read-only migration planner for Burbot workspace data and FundPilot.",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "start": "node src/discover.mjs",
-    "discover": "node src/discover.mjs",
+    "start": "node src/cli.mjs",
+    "migration:plan": "node src/cli.mjs",
+    "test": "node --test",
     "browser:install": "playwright install chromium"
   },
-  "dependencies": {
+  "devDependencies": {
     "playwright": "1.65.1"
   }
 }
