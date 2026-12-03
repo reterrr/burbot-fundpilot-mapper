@@ -32,6 +32,28 @@ exports. Use `FUNDPILOT_URL` to select an alternate FundPilot origin and
 `--namespace NAME` to keep different Burbot workspaces distinct. Use the same
 namespace for subsequent exports of a workspace.
 
+### Production write guard
+
+`plan` and `verify` are read-only and do not require a write confirmation.
+`apply` and `resume` target the configured `FUNDPILOT_URL`, which defaults
+to **https://fundpilot.pl (production)**. Before writing to production, pass
+`--confirm-production` explicitly, after verifying the intended input, target,
+and `--namespace`. The shipped synthetic smoke-test fixture is always rejected
+for production writes, even when confirmation is present.
+
+For development, select an isolated FundPilot instance with `FUNDPILOT_URL`
+and a session recorded for that instance; a namespace does **not** make a
+production URL into a test environment.
+
+```sh
+# Read-only against production:
+docker compose run --rm mapper --input /input/burbot-portable.json --mode plan
+
+# Only for reviewed real data and with deliberate authorization:
+docker compose run --rm mapper --input /input/burbot-portable.json \
+  --mode apply --confirm-production
+```
+
 ### Save or renew a session
 
 On a machine with a graphical session, install Node.js 22.16 or newer and run the following commands.
