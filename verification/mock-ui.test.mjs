@@ -40,7 +40,7 @@ async function fixture(t) {
           "-p", "fundpilot-mapper-ci", "run", "--rm", "mapper",
           "--mode", mode, "--local-files", "/input/files",
           ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])],
-        { cwd, signal: t.signal, timeout: 85000, env: { ...process.env, FUNDPILOT_URL: baseUrl } });
+        { cwd, signal: t.signal, timeout: 85000, env: { ...process.env, FUNDPILOT_URL: baseUrl, MAPPER_BUILD_CONTEXT: cwd } });
       } else {
         await exec(process.execPath, ["src/mapper.mjs", "--mode", mode,
           "--base-url", baseUrl, "--input-dir", join(directory, "imports"),

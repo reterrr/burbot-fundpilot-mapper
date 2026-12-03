@@ -1,6 +1,7 @@
 services:
   mapper:
-    build: .
+    build:
+      context: ${MAPPER_BUILD_CONTEXT:-.}
     init: true
     shm_size: 512m
     user: "${FUNDPILOT_UID:-1000}:${FUNDPILOT_GID:-1000}"
