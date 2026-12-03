@@ -7,6 +7,7 @@ import { buildPlan } from "./migration/planner.mjs";
 import { migrate, writeReports } from "./migration/run.mjs";
 import { Files } from "./migration/files.mjs";
 import { loadRegistry } from "./migration/registry.mjs";
+import { formatMigrationReview } from "./migration/review-links.mjs";
 import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
 
 const usage = `Usage: npm start -- [--input PATH] [--mode plan|apply|verify|resume]
@@ -87,6 +88,9 @@ async function main() {
   for (const [status, count] of Object.entries(counts)) if (count) console.log(status + " " + count);
   console.log("Verified " + verified + ", file failures " + fileFailures +
     ", retained unsupported fields " + unsupportedFields + ". Six reports written.");
+  const review = formatMigrationReview(reports, { baseUrl: options["base-url"] });
+  if (review) console.log(review);
+  else console.log("No actionable issues or unmapped fields.");
   if (counts.FAILED || (options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE))) {
     process.exitCode = 2;
   }
