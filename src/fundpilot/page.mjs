@@ -165,7 +165,7 @@ export async function catalogue(page, { items, empty, collect, ceiling = 1000 })
         '[class~="pagination"]',
       ].join(", ")).filter({ visible: true });
       const numericCurrentPage = page.locator('[aria-current="page"]')
-        .filter({ hasText: /^\\s*\\d+\\s*$/u, visible: true });
+        .filter({ hasText: /^\s*\d+\s*$/u, visible: true });
       const previous = button(page, previousLabel).or(link(page, previousLabel));
       if (await visible(previous) || await pagination.count() || await numericCurrentPage.count()) {
         throw new MigrationError("INCOMPLETE_LOOKUP", "FundPilot exposes pagination with no confirmed final page.");
