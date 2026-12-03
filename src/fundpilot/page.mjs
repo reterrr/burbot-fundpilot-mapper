@@ -152,10 +152,22 @@ export async function catalogue(page, { items, empty, collect, ceiling = 1000 })
     const next = button(page, nextLabel).or(link(page, nextLabel)).filter({ visible: true });
     if (await next.count() > 1) throw new MigrationError("INCOMPLETE_LOOKUP", "Several possible next-page controls were found.");
     if (!await next.count()) {
-      const pageControl = page.locator('[aria-current="page"], nav[aria-label*="agin"], nav[aria-label*="tron"]')
-        .filter({ visible: true });
+      // aria-current="page" also marks the main sidebar link and the active
+      // "Operatorzy" tab. Neither proves that the list is paginated.
+      // Only treat explicit pagination containers or numbered page controls
+      // as evidence of an unconfirmed final page.
+      const pagination = page.locator([
+        'nav[aria-label*="pagin" i]',
+        'nav[aria-label*="stron" i]',
+        '[role="navigation"][aria-label*="pagin" i]',
+        '[role="navigation"][aria-label*="stron" i]',
+        '[data-testid*="pagin" i]',
+        '[class~="pagination"]',
+      ].join(", ")).filter({ visible: true });
+      const numericCurrentPage = page.locator('[aria-current="page"]')
+        .filter({ hasText: /^\\s*\\d+\\s*$/u, visible: true });
       const previous = button(page, previousLabel).or(link(page, previousLabel));
-      if (await visible(previous) || await pageControl.count()) {
+      if (await visible(previous) || await pagination.count() || await numericCurrentPage.count()) {
         throw new MigrationError("INCOMPLETE_LOOKUP", "FundPilot exposes pagination with no confirmed final page.");
       }
       return uniqueTargets(results);
