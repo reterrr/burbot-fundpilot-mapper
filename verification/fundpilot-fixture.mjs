@@ -47,7 +47,8 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, firstVersionModal: false,
-    firstVersionOpens: 0, hideOperatorEdit: false, showProjectCreateControl: false,
+    firstVersionOpens: 0, duplicateFirstVersionAction: false,
+    hideOperatorEdit: false, showProjectCreateControl: false,
     shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false, projectOwnerSurface: null,
   };
   let nextId = 700;
@@ -293,7 +294,11 @@ globalThis.readDetails=()=>{
           '<h2>' + html(selected.name) + '</h2><p>Nie utworzono jeszcze pierwszej wersji.</p>' +
           '<button onclick="location.href=\'' + work(selected.id) +
           '?firstVersion=1\'">Utwórz pierwszą wersję</button></div>' : "";
-        return send(field("round-search", "Szukaj naboru", "", "search") + (list || "<p>Brak naborów</p>") + modal);
+        const extraAction = selected && state.duplicateFirstVersionAction ?
+          '<button type="button" onclick="location.href=\'' + work("999") +
+          '\'">Utwórz pierwszą wersję</button>' : "";
+        return send(field("round-search", "Szukaj naboru", "", "search") +
+          (list || "<p>Brak naborów</p>") + extraAction + modal);
       }
       return send(field("round-search", "Szukaj naboru", "", "search") + (state.rounds.length ?
         state.rounds.map((r) => state.expandRound ?
