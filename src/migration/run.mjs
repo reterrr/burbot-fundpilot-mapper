@@ -61,7 +61,7 @@ function aliases(op, context) {
 }
 
 export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity, operatorMap = new Map(),
-  projectMap = new Map(), baseUrl }) {
+  projectMap = new Map(), baseUrl, onProgress = () => {} }) {
   if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, resume or verify.");
   const apply = mode === "apply" || mode === "resume";
   const projectKeys = new Set(plan.operations.filter(({ entityType }) => entityType === "OPERATOR_PROJECT")
@@ -93,17 +93,27 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   let nextFile = 0;
   await Promise.all(Array.from({ length: Math.min(2, fileOperations.length) }, async () => {
     while (nextFile < fileOperations.length) {
-      const operation = fileOperations[nextFile++];
+      const index = nextFile++;
+      const operation = fileOperations[index];
       const { id, payload, blockingConflicts } = operation;
+      const key = operation.sourceRowKey ?? operation.sourceObjectId;
+      onProgress({ phase: "file", action: "START", index: index + 1,
+        total: fileOperations.length, key });
       const identity = semanticInput(operation, mappings.get(id).fields);
       try {
         const invalid = blockingConflicts.find(({ code }) => ["DUPLICATE_SOURCE_ID", "INVALID_SOURCE_IDENTITY", "MISSING_REFERENCE", "INVALID_FILE_URL"].includes(code));
         if (invalid) throw new MigrationError(invalid.code, invalid.message);
         const previous = registry.get(aliasesFor(operation))?.fileArtifact;
         const cachedDigest = previous?.identity === identity ? previous.sha256 : undefined;
-        artifacts.set(id, { identity, asset: await files.prepare(payload, { cachedDigest }) });
+        const asset = await files.prepare(payload, { cachedDigest });
+        artifacts.set(id, { identity, asset });
+        onProgress({ phase: "file", action: "DONE", index: index + 1, total: fileOperations.length,
+          key, status: "READY", via: asset.via });
       } catch (error) {
-        artifacts.set(id, { identity, problem: diagnostic(error, "The file could not be downloaded or verified.") });
+        const problem = diagnostic(error, "The file could not be downloaded or verified.");
+        artifacts.set(id, { identity, problem });
+        onProgress({ phase: "file", action: "DONE", index: index + 1, total: fileOperations.length,
+          key, status: "UNAVAILABLE", code: problem.code });
       }
     }
   }));
@@ -462,13 +472,26 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     }
   }
 
-  for (const operation of plan.operations) preflight.set(operation.id, await process(operation, preflight, false));
+  for (let index = 0; index < plan.operations.length; index++) {
+    const operation = plan.operations[index];
+    const meta = { phase: "preflight", index: index + 1, total: plan.operations.length,
+      entityType: operation.entityType, key: operation.sourceRowKey ?? operation.sourceObjectId };
+    onProgress({ ...meta, action: "START" });
+    const result = await process(operation, preflight, false);
+    preflight.set(operation.id, result);
+    onProgress({ ...meta, action: "DONE", status: result.status, targetId: result.target?.id,
+      code: result.problems?.[0]?.code });
+  }
   const pendingProjects = registry.pendingProjects();
   const writeBlocker = apply && pendingProjects.length ? issue("PROJECT_RECONCILIATION_REQUIRED",
     "Reconcile pending project writes before continuing the migration.") : undefined;
   if (apply && !writeBlocker) {
     remote.beginWrites?.();
-    for (const operation of plan.operations) {
+    for (let index = 0; index < plan.operations.length; index++) {
+      const operation = plan.operations[index];
+      const meta = { phase: "execute", index: index + 1, total: plan.operations.length,
+        entityType: operation.entityType, key: operation.sourceRowKey ?? operation.sourceObjectId };
+      onProgress({ ...meta, action: "START" });
       const review = preflight.get(operation.id);
       const newlyResolved = review.problems.length > 0 && review.problems.every((problem) =>
         problem.code === "BLOCKED_DEPENDENCY" && problem.dependencies?.length &&
@@ -482,6 +505,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       } else {
         execution.set(operation.id, await process(operation, execution, true));
       }
+      const result = execution.get(operation.id);
+      onProgress({ ...meta, action: "DONE", status: result.status, targetId: result.target?.id,
+        code: result.problems?.[0]?.code });
     }
   }
   const results = [...(execution.size ? execution : preflight).values()];

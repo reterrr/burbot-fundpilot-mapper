@@ -68,7 +68,7 @@ async function fixture(t) {
   await writeFile(join(directory, ".auth/fundpilot.json"), JSON.stringify(auth));
 
   async function run(mode, expectedExit = 0, explicit = true, operatorMap,
-    { projectMap, interruptProject, inspectProjectId } = {}) {
+    { projectMap, interruptProject, inspectProjectId, verbose = false } = {}) {
     let code = 0;
     let stderr;
     let stdout;
@@ -84,13 +84,15 @@ async function fixture(t) {
       "-p", "fundpilot-mapper-ci", "run", "--rm", "--name", container, "mapper", ...modeArgs,
       ...(operatorMap ? ["--operator-map", "/input/operator-map.json"] : []),
       ...(projectMap ? ["--project-map", "/input/project-map.json"] : []),
-      ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])] :
+      ...(explicit ? ["--input", "/input/burbot-portable.json"] : []),
+      ...(verbose ? ["--verbose"] : [])] :
       ["src/mapper.mjs", ...modeArgs, "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
         "--data", join(directory, "migration-data"), "--out", join(directory, "migration-output"),
         "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
         ...(operatorMap ? ["--operator-map", overridePath] : []),
         ...(projectMap ? ["--project-map", projectMapPath] : []),
-        ...(explicit ? ["--input", file] : [])];
+        ...(explicit ? ["--input", file] : []),
+        ...(verbose ? ["--verbose"] : [])];
     try {
       const running = exec(compose ? "docker" : process.execPath, args, { cwd, signal: t.signal, timeout: 85_000, env });
       if (interruptProject) {
@@ -99,7 +101,7 @@ async function fixture(t) {
           else running.child.kill("SIGKILL");
         };
       }
-      ({ stdout } = await running);
+      ({ stdout, stderr } = await running);
     } catch (error) {
       code = error.code ?? error.signal;
       stderr = error.stderr ?? error.message;
@@ -120,7 +122,7 @@ async function fixture(t) {
       assert.equal(code, expectedExit, [stderr, JSON.stringify(details)].filter(Boolean).join("\n"));
     }
     if (inspectProjectId) return { stdout, report: await report("project-owner-" + inspectProjectId) };
-    return { stdout, summary: await report("summary"), execution: await report("execution"),
+    return { stdout, stderr, summary: await report("summary"), execution: await report("execution"),
       verification: await report("verification"), reconciliation: await report("reconciliation"), issues: await report("issues"),
       losses: await report("mapping-losses"), effective: await report("effective-recruitments"),
       ...(mode === "reconcile" && { projectMapReview: await report("project-map.review") }) };
@@ -140,6 +142,20 @@ async function fixture(t) {
     return writeFile(file, JSON.stringify(data));
   } };
 }
+
+test("verbose reconcile shows browser and per-operation progress without any writes", {
+  timeout: 100_000,
+}, async (t) => {
+  const app = await fixture(t);
+  await app.put(await input());
+  const result = await app.run("reconcile", 0, true, undefined, { verbose: true });
+  assert.match(result.stderr, /\[browser\/LAUNCH\] headless=true/);
+  assert.match(result.stderr, /\[preflight\/START\] index=1/);
+  assert.match(result.stderr, /\[preflight\/DONE\] index=1/);
+  assert.match(result.stderr, /\[lookup\/START\]/);
+  assert.match(result.stderr, /\[lookup\/DONE\]/);
+  assert.equal(app.state.writes.length, 0);
+});
 
 test("plan, apply, verify and repeated apply through the recorded form controls", { timeout: 150_000 }, async (t) => {
   const app = await fixture(t);

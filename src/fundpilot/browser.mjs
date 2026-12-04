@@ -45,13 +45,15 @@ export async function storageState(path) {
   }
 }
 
-export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOptions = {}, checkOperatorPage = true }) {
+export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOptions = {},
+  checkOperatorPage = true, onProgress = () => {} }) {
   const state = await storageState(authPath);
   const target = webUrl(baseUrl);
   if (!target || target.pathname !== "/" || target.search || target.hash) {
     throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
   }
   let browser;
+  onProgress({ phase: "browser", action: "LAUNCH", headless: browserOptions.headless !== false });
   try {
     browser = await chromium.launch(browserOptions);
   } catch {
@@ -63,7 +65,8 @@ export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOpt
     const page = await context.newPage();
     page.setDefaultTimeout(9_000);
     page.setDefaultNavigationTimeout(20_000);
-    const remote = new FundPilot(context, page, target.origin, readOnly);
+    const remote = new FundPilot(context, page, target.origin, readOnly, onProgress);
+    onProgress({ phase: "browser", action: "SESSION_READY", status: readOnly ? "READ_ONLY" : "WRITE_ENABLED" });
     await remote.enableRequestGuard();
     if (checkOperatorPage) {
       await navigate(page, PATH.operators, target.origin);
@@ -80,9 +83,9 @@ export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOpt
   }
 }
 
-export async function inspectFundPilotProject({ baseUrl, authPath, projectId, headed }) {
+export async function inspectFundPilotProject({ baseUrl, authPath, projectId, headed, onProgress = () => {} }) {
   const { remote, close } = await connectFundPilot({ baseUrl, authPath, readOnly: true, checkOperatorPage: false,
-    browserOptions: { headless: !headed } });
+    browserOptions: { headless: !headed }, onProgress });
   try {
     return await inspectProjectOwner(remote.page, projectId, remote.origin);
   } finally {
@@ -90,9 +93,9 @@ export async function inspectFundPilotProject({ baseUrl, authPath, projectId, he
   }
 }
 
-export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed }) {
+export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed, onProgress = () => {} }) {
   const { remote, close } = await connectFundPilot({ baseUrl, authPath, readOnly: true,
-    checkOperatorPage: false, browserOptions: { headless: !headed } });
+    checkOperatorPage: false, browserOptions: { headless: !headed }, onProgress });
   let stage = "START";
   let diagnostics = null;
   try {
@@ -100,6 +103,7 @@ export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed }
       { onStep: (next, summary) => {
         stage = next;
         diagnostics = summary ?? null;
+        onProgress({ phase: "catalogue", action: next, ...(summary ?? {}) });
       } });
     return { version: 1, result: "RECRUITMENT_CATALOGUE_CONFIRMED", total: rows.length };
   } catch (error) {
@@ -115,7 +119,8 @@ export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed }
 }
 
 export class FundPilot {
-  constructor(context, page, origin, readOnly) {
+  constructor(context, page, origin, readOnly, onProgress = () => {}) {
+    this.onProgress = onProgress;
     this.context = context;
     this.page = page;
     this.origin = origin;
@@ -130,7 +135,11 @@ export class FundPilot {
 
   identityOptions(list, read) {
     const snapshot = (kind, pointer) => {
-      const load = () => pointer ? identityLists[kind](this.page, pointer, this.origin) : identityLists[kind](this.page, this.origin);
+      const load = () => pointer ? identityLists[kind](this.page, pointer, this.origin) :
+        kind === "listRecruitments" ?
+          identityLists[kind](this.page, this.origin, { onStep: (action, summary) =>
+            this.onProgress({ phase: "catalogue", action, ...(summary ?? {}) }) }) :
+          identityLists[kind](this.page, this.origin);
       if (!this.discovery) return load();
       const key = JSON.stringify([kind, pointer?.id]);
       if (!this.discovery.has(key)) this.discovery.set(key, load());
@@ -186,6 +195,16 @@ export class FundPilot {
   }
 
   async lookup(request, entry) {
+    const { operation } = request;
+    const key = operation.sourceRowKey ?? operation.sourceObjectId;
+    this.onProgress({ phase: "lookup", action: "START", entityType: operation.entityType, key });
+    const result = await this.lookupInternal(request, entry);
+    this.onProgress({ phase: "lookup", action: "DONE", entityType: operation.entityType, key,
+      status: result?.status, targetId: result?.target?.id, code: result?.problem?.code });
+    return result;
+  }
+
+  async lookupInternal(request, entry) {
     const { operation, payload, context } = request;
     const { page, origin } = this;
     const mapped = entry?.target;

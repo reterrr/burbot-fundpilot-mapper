@@ -391,9 +391,9 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
     empty: page.getByText(/^(?:Brak naborów|Nie znaleziono naborów)[.!]?$/iu),
     collect: async (row) => {
       const rowPosition = ++examinedRows;
-      onStep("READ_ROW", { rowPosition });
       const operatorId = numericId(await row.getAttribute("data-operator-id"));
       const id = numericId(await row.getAttribute("data-round-id"));
+      onStep("READ_ROW", { rowPosition, roundId: id });
       const name = (await row.getAttribute("aria-label") ?? await row.innerText()).replace(openRound, "").trim();
       if (id) return { id, operatorId, name, url: new URL(PATH.conditions(id), origin).href };
       // Read the control ID before the click: opening a round can re-render the
@@ -401,7 +401,7 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
       const panelId = await row.getAttribute("aria-controls");
       const catalogueUrl = page.url();
       const catalogueCount = await button(page, openRound).filter({ visible: true }).count();
-      onStep("EXPAND_ROW");
+      onStep("EXPAND_ROW", { rowPosition });
       await row.click();
       const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
       const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
@@ -426,15 +426,16 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
         const firstVersion = selection.action;
         // Opening an editor is GET-only; assigning a version requires SAVE.
         // The read-only request guard blocks any unexpected write request.
-        onStep("OPEN_FIRST_VERSION");
+        onStep("OPEN_FIRST_VERSION", { rowPosition, roundId: modalRoundId });
         await firstVersion.click();
-        onStep("WAIT_FIRST_VERSION_EDITOR");
+        onStep("WAIT_FIRST_VERSION_EDITOR", { rowPosition, roundId: modalRoundId });
         await page.waitForURL((url) => roundPattern.test(url.pathname));
         const pointer = roundPointer(page, page.url());
         if (!pointer || pointer.id !== modalRoundId) {
           throw new MigrationError("INCOMPLETE_LOOKUP",
             "The first-version editor does not match the selected recruitment.");
         }
+        onStep("EDITOR_CONFIRMED", { rowPosition, roundId: pointer.id });
         await restoreRecruitmentList(page, origin, catalogueUrl, row, name,
           catalogueCount, onStep, rowPosition);
         return { ...pointer, name, operatorId };
@@ -472,6 +473,7 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
             "The opened editor does not match the selected recruitment.");
         }
       }
+      onStep("EDITOR_CONFIRMED", { rowPosition, roundId: pointer.id });
       // Also close the modal when the editor was an <a href> and no click was
       // needed: otherwise the next catalogue item could be covered by it.
       await restoreRecruitmentList(page, origin, catalogueUrl, row, name,

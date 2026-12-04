@@ -14,8 +14,8 @@ import { formatMigrationReview } from "./migration/review-links.mjs";
 import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
 
 const usage = `Usage: npm start -- [--input PATH] [--mode plan|reconcile|apply|verify|resume]
-       npm start -- --inspect-project-owner ID [--headed] [--out DIR]
-       npm start -- --inspect-recruitments [--headed] [--out DIR]
+       npm start -- --inspect-project-owner ID [--headed] [--verbose] [--out DIR]
+       npm start -- --inspect-recruitments [--headed] [--verbose] [--out DIR]
 
 The default mode is plan. A single supported export in the input directory is selected automatically.
 
@@ -32,11 +32,30 @@ The default mode is plan. A single supported export in the input directory is se
   --project-map PATH   JSON array of explicitly confirmed project and main-operator associations (read-only modes)
   --inspect-project-owner ID  Inspect one saved project with a read-only session
   --inspect-recruitments  Diagnose recruitment listing without migration
-  --headed              Show Chromium during a focused inspection
+  --headed              Display Chromium during any mode (default: headless)
+  --verbose             Print detailed safe operation, browser, and catalogue progress to stderr
   --confirm-production  Explicit authorization for apply/resume on fundpilot.pl
 `;
 
 const fixtures = new Set(["arleg-fixture", "grant-r16", "round-r16", "round-demo"]);
+
+// Bounded operational metadata only. Never log HTML, headers, cookies, tokens,
+// request bodies, raw Playwright errors or document contents.
+function createProgressLogger(verbose) {
+  if (!verbose) return () => {};
+  const safe = (value, limit = 110) =>
+    String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/gu, " ")
+      .replace(/[^\p{L}\p{N}_.:\/@-]/gu, "_").slice(0, limit);
+  const fields = ["index", "total", "rowPosition", "roundId", "entityType", "key", "status",
+    "targetId", "code", "method", "visibleActions", "titleMatches", "closestTitleMatches",
+    "roundIdPresent", "expectedRows", "restoredRows", "positionMatches", "via", "headless"];
+  return (event) => {
+    const attrs = fields.filter((name) => event[name] !== undefined && event[name] !== null)
+      .map((name) => name + "=" + safe(event[name])).join(" ");
+    console.error(new Date().toISOString() + " [" + safe(event.phase, 30) + "/" +
+      safe(event.action, 48) + "]" + (attrs ? " " + attrs : ""));
+  };
+}
 
 function authorizeWrite(document, path, target, readOnly, confirmed) {
   const host = target.hostname.replace(/\.$/u, "");
@@ -76,7 +95,7 @@ async function readOperatorMap(path) {
   throw new MigrationError("INVALID_OPERATOR_MAP", "Use a JSON object mapping stable operator keys to positive FundPilot ID strings.");
 }
 
-async function runProjectInspection(options, origin, output) {
+async function runProjectInspection(options, origin, output, progress) {
   const projectId = options["inspect-project-owner"];
   if (!/^[1-9]\d{0,19}$/u.test(projectId)) {
     throw new MigrationError("INVALID_PROJECT_ID", "Specify a positive FundPilot project ID.");
@@ -85,12 +104,16 @@ async function runProjectInspection(options, origin, output) {
     throw new MigrationError("INSPECTION_READ_ONLY", "Run project inspection independently of migration modes.");
   }
   let report;
+  progress({ phase: "inspection", action: "PROJECT_START", roundId: projectId });
   try {
-    report = await inspectFundPilotProject({ baseUrl: origin, authPath: options.auth, projectId, headed: options.headed });
+    report = await inspectFundPilotProject({
+      baseUrl: origin, authPath: options.auth, projectId, headed: options.headed, onProgress: progress,
+    });
   } catch (error) {
     report = { version: 1, projectId, result: "PROJECT_INSPECTION_FAILED",
       problem: diagnostic(error, "Could not inspect the saved FundPilot project.") };
   }
+  progress({ phase: "inspection", action: "PROJECT_DONE", roundId: projectId, status: report.result });
   const filename = `project-owner-${projectId}.json`;
   await writeReports(output, { [filename]: report });
   const operators = report.operatorIds?.length ? " | FundPilot operators " + report.operatorIds.join(", ") : "";
@@ -103,20 +126,23 @@ async function runProjectInspection(options, origin, output) {
   if (report.result !== "PROJECT_OWNER_CONFIRMED") process.exitCode = report.problem ? 1 : 2;
 }
 
-async function runRecruitmentInspection(options, origin, output) {
+async function runRecruitmentInspection(options, origin, output, progress) {
   if (options.mode !== "plan" || options["confirm-production"] ||
       options["inspect-project-owner"] !== undefined) {
     throw new MigrationError("INSPECTION_READ_ONLY", "Run recruitment inspection independently of migration and project inspection.");
   }
   let report;
+  progress({ phase: "inspection", action: "RECRUITMENT_START" });
   try {
     report = await inspectFundPilotRecruitments({
-      baseUrl: origin, authPath: options.auth, headed: options.headed,
+      baseUrl: origin, authPath: options.auth, headed: options.headed, onProgress: progress,
     });
   } catch (error) {
     report = { version: 1, result: "RECRUITMENT_INSPECTION_FAILED",
       problem: diagnostic(error, "Could not inspect the recruitment catalogue.") };
   }
+  progress({ phase: "inspection", action: "RECRUITMENT_DONE", status: report.result,
+    total: report.total, code: report.errorType ?? report.problem?.code });
   const filename = "recruitment-catalogue.json";
   await writeReports(output, { [filename]: report });
   console.log("Recruitment catalogue | " + report.result +
@@ -143,8 +169,9 @@ async function main() {
       "operator-map": { type: "string" },
       "project-map": { type: "string" },
       "inspect-project-owner": { type: "string" },
-       "inspect-recruitments": { type: "boolean" },
+      "inspect-recruitments": { type: "boolean" },
       headed: { type: "boolean" },
+      verbose: { type: "boolean" },
       "confirm-production": { type: "boolean" },
     } }));
   } catch {
@@ -162,9 +189,10 @@ async function main() {
     throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
   }
   const output = resolve(options.out);
-  if (options["inspect-recruitments"]) return runRecruitmentInspection(options, target.origin, output);
-  if (options["inspect-project-owner"] !== undefined) return runProjectInspection(options, target.origin, output);
-  if (options.headed) throw new MigrationError("INVALID_OPTIONS", "Use --headed with a focused inspection.");
+  const progress = createProgressLogger(options.verbose);
+  if (options["inspect-recruitments"]) return runRecruitmentInspection(options, target.origin, output, progress);
+  if (options["inspect-project-owner"] !== undefined)
+    return runProjectInspection(options, target.origin, output, progress);
   const readOnly = ["plan", "reconcile", "verify"].includes(options.mode);
   if (!readOnly && options["project-map"] !== undefined) {
     throw new MigrationError("INVALID_PROJECT_MAP", "Confirm project mappings in a read-only run before resuming.");
@@ -186,6 +214,7 @@ async function main() {
   const files = new Files({ directory: options.downloads, localDirectory: options["local-files"], burbot, firefox,
     maxBytes: configuredInt("MAPPER_DOWNLOAD_MAX_MIB", 100, 1, 100) * MiB,
     timeoutMs: configuredInt("MAPPER_FILE_TIMEOUT_MS", 30_000, 250, 300_000) });
+  progress({ phase: "migration", action: "INPUT_LOADED", status: options.mode });
   const { recovered, issues } = await resolvePortableDependencies(input.document, burbot);
   if (recovered.length) authorizeWrite({ objects: recovered }, input.path, target, readOnly, options["confirm-production"]);
   const model = normalizePortable(input.document, { file: input.path, fingerprint: input.fingerprint, recovered, issues });
@@ -196,12 +225,17 @@ async function main() {
   let connectionProblem;
   try {
     registry = await loadRegistry(options.data, JSON.stringify([target.origin, options.namespace]));
-    try { browser = await connectFundPilot({ baseUrl: target.origin, authPath: options.auth, readOnly }); }
+    try {
+      browser = await connectFundPilot({ baseUrl: target.origin, authPath: options.auth,
+        readOnly, browserOptions: { headless: !options.headed }, onProgress: progress });
+    }
     catch (error) { connectionProblem = diagnostic(error, "The FundPilot connection could not be opened."); }
     const remote = browser?.remote ?? { lookup: async () => ({ status: "LOOKUP_FAILED", problem: connectionProblem }) };
-    reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit, operatorMap, projectMap, baseUrl: target.origin });
+    reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit,
+      operatorMap, projectMap, baseUrl: target.origin, onProgress: progress });
     if (connectionProblem) reports["summary.json"].error = connectionProblem;
     await writeReports(output, reports);
+    progress({ phase: "migration", action: "REPORTS_WRITTEN" });
   } catch (error) {
     const problem = diagnostic(error, "The migration could not finish. Check directory access and the FundPilot connection.");
     if (!reports && problem.code !== "REGISTRY_BUSY") await writeReports(output, {
