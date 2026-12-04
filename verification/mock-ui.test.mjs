@@ -210,6 +210,9 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   app.state.rounds.push({ id: recruitmentId, operatorId, name: round.data.external_number,
     official: round.data.source_number, values: { programId: projectId },
     files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } });
+  // The fake app hides the underlying search/list when ?roundId is present,
+  // as the live FundPilot overlay does. Reopening that URL must never count
+  // as a successful restoration of the catalogue.
   // A later, already-versioned round uses the edit action in a modal and
   // has an unrelated identically named edit button elsewhere on the page.
   app.state.rounds.push({ id: "280", operatorId, name: "Different round", versioned: true,
