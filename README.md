@@ -78,6 +78,42 @@ the token exclusively to this configured loopback origin. The [Burbot mapper
 API contract](https://github.com/reterrr/extension/blob/main/docs/mapper-api.md)
 describes the request and response fields.
 
+### Visible browser and detailed progress logs
+
+Playwright runs **headless by default**. For a live browser window on a
+desktop machine with a graphical session, use `--headed`. Add `--verbose`
+to see timestamped operations, list navigation, lookup outcomes, and file
+preparation without exposing cookies, tokens, page HTML, or document bodies.
+
+```sh
+mkdir -p migration-output
+npm start -- --input imports/burbot-portable-2026-12-03T19-10-09-667Z.json \
+  --data migration-data --namespace workspace --mode reconcile \
+  --headed --verbose --out migration-output/reconcile-visible \
+  2>&1 | tee migration-output/reconcile-visible.log
+```
+
+To inspect only the recruitment catalogue (without parsing Portable input):
+
+```sh
+npm start -- --inspect-recruitments --headed --verbose \
+  --auth .auth/fundpilot.json --out migration-output/inspect-visible \
+  2>&1 | tee migration-output/inspect-visible.log
+```
+
+The verbose stream identifies each file/preflight/execution operation with
+its index, type, source key, result, target ID and problem code. Browser
+steps include `OPEN_FIRST_VERSION`, `EDITOR_CONFIRMED`, and `RESTORE_LIST`.
+These logs may contain workspace identifiers and should be handled as
+private metadata. Existing JSON reports are still written as before.
+
+`--headed` works locally when Chromium can access your desktop display.
+The standard Docker Compose image has no configured GUI display, so
+`docker compose run ... --headed` needs separately configured X11/Wayland
+forwarding. `reconcile` remains read-only against FundPilot but updates the
+local SQLite registry. `--headed` and `--verbose` do not enable writes;
+production `apply`/`resume` still require `--confirm-production`.
+
 ### Review links in terminal output
 
 After `plan`, `reconcile`, `apply`, `verify` or `resume`, the CLI prints actionable
