@@ -30,6 +30,7 @@ The default mode is plan. A single supported export in the input directory is se
   --namespace NAME     Identity namespace, default workspace
   --operator-map PATH  JSON object of Portable operator keys to confirmed FundPilot ID strings
   --project-map PATH   JSON array of explicitly confirmed project and main-operator associations (read-only modes)
+  --funding-rate-policy strict|maximum-conditional  Default strict; highest source rate with conditional note
   --inspect-project-owner ID  Inspect one saved project with a read-only session
   --inspect-recruitments  Diagnose recruitment listing without migration
   --headed              Display Chromium during any mode (default: headless)
@@ -168,6 +169,7 @@ async function main() {
       namespace: { type: "string", default: "workspace" },
       "operator-map": { type: "string" },
       "project-map": { type: "string" },
+      "funding-rate-policy": { type: "string", default: "strict" },
       "inspect-project-owner": { type: "string" },
       "inspect-recruitments": { type: "boolean" },
       headed: { type: "boolean" },
@@ -183,6 +185,9 @@ async function main() {
   }
   if (!["plan", "reconcile", "apply", "resume", "verify"].includes(options.mode)) {
     throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, verify or resume.");
+  }
+  if (!["strict", "maximum-conditional"].includes(options["funding-rate-policy"])) {
+    throw new MigrationError("INVALID_FUNDING_RATE_POLICY", "Choose strict or maximum-conditional.");
   }
   const target = webUrl(options["base-url"]);
   if (!target || target.pathname !== "/" || target.search || target.hash) {
@@ -232,7 +237,8 @@ async function main() {
     catch (error) { connectionProblem = diagnostic(error, "The FundPilot connection could not be opened."); }
     const remote = browser?.remote ?? { lookup: async () => ({ status: "LOOKUP_FAILED", problem: connectionProblem }) };
     reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit,
-      operatorMap, projectMap, baseUrl: target.origin, onProgress: progress });
+      operatorMap, projectMap, fundingRatePolicy: options["funding-rate-policy"],
+      baseUrl: target.origin, onProgress: progress });
     if (connectionProblem) reports["summary.json"].error = connectionProblem;
     await writeReports(output, reports);
     progress({ phase: "migration", action: "REPORTS_WRITTEN" });
