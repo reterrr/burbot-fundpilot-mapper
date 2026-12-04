@@ -4,7 +4,8 @@ import { numericId, projectTargetFromUrl } from "./page.mjs";
 const bodyLimit = 8 * 1024 * 1024;
 const resourceNames = /^(?:selected|current|saved)?(?:funding|operator)?(?:project|program)s?$/u;
 const projectIdKeys = /^(?:(?:funding|operator))?(?:project|program)id$/u;
-const operatorKeys = /^(?:(?:funding|owner))?operator(?:id)?$/u;
+// FundPilot's saved programs[] records use institutionId for the owning operator.
+const operatorKeys = /^(?:(?:funding|owner))?operator(?:id)?$|^institutionid$/u;
 const unsafeContext = /auth|cookie|credential|secret|token|password|session|filter|default|draft|form|input|mutation|create|^new|preview|searchparams/u;
 const words = new Set(("api dashboard admin funding library projects project programs program operator operators " +
   "owner owners ownership current selected saved funding fund pilot record records data attributes " +
