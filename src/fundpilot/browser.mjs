@@ -99,7 +99,7 @@ export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed }
     const rows = await identityLists.listRecruitments(remote.page, remote.origin,
       { onStep: (next, summary) => {
         stage = next;
-        if (summary) diagnostics = summary;
+        diagnostics = summary ?? null;
       } });
     return { version: 1, result: "RECRUITMENT_CATALOGUE_CONFIRMED", total: rows.length };
   } catch (error) {
