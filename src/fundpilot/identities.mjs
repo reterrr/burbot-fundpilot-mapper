@@ -343,22 +343,35 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
       await row.click();
       const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
       const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
-      const firstVersion = button(page, "Utwórz pierwszą wersję").filter({ visible: true });
+      const firstVersionButtons = button(page, "Utwórz pierwszą wersję").filter({ visible: true });
       onStep("WAIT_ROUND_ACTION");
-      await firstVersion.or(edit).first().waitFor({ state: "visible" });
-      if (await firstVersion.count()) {
+      await firstVersionButtons.or(edit).first().waitFor({ state: "visible" });
+      if (await firstVersionButtons.count()) {
         // Next.js can render the modal before its roundId query is committed.
         // Wait for that URL and never infer identity from the modal title.
         await page.waitForURL((url) => url.origin === origin && url.pathname === PATH.funding &&
           Boolean(numericId(url.searchParams.get("roundId"))));
         const modalRoundId = numericId(new URL(page.url()).searchParams.get("roundId"));
-        // This is the recorded unversioned-round workflow: the modal opens an
-        // editor; a version is assigned only on SAVE. Never submit that form
-        // during identity discovery. The read-only request guard still blocks POST.
-        if (await firstVersion.count() !== 1 || !modalRoundId) {
-          throw new MigrationError("INCOMPLETE_LOOKUP",
-            "The first-version modal did not identify one saved FundPilot recruitment.");
+        // A page may contain more than one visible 'Utwórz pierwszą wersję'
+        // action. Select the button inside the ACTIVE dialog, never the first
+        // global match (which could refer to a different round).
+        const modalWithAction = page.locator('[role="dialog"][aria-modal="true"]')
+          .filter({ visible: true, has: firstVersionButtons });
+        const dialogWithAction = page.getByRole("dialog")
+          .filter({ visible: true, has: firstVersionButtons });
+        const activeCount = await modalWithAction.count();
+        const dialogCount = await dialogWithAction.count();
+        const scope = activeCount === 1 ? modalWithAction :
+          dialogCount === 1 ? dialogWithAction : page;
+        const firstVersion = button(scope, "Utwórz pierwszą wersję").filter({ visible: true });
+        const actionCount = await firstVersion.count();
+        if (!modalRoundId || activeCount > 1 || (activeCount !== 1 && dialogCount > 1) ||
+            actionCount !== 1) {
+          throw new MigrationError("FIRST_VERSION_ACTION_AMBIGUOUS",
+            "Cannot identify one first-version action in the selected FundPilot recruitment dialog.");
         }
+        // Opening an editor is GET-only; assigning a version requires SAVE.
+        // The read-only request guard blocks any unexpected write request.
         onStep("OPEN_FIRST_VERSION");
         await firstVersion.click();
         onStep("WAIT_FIRST_VERSION_EDITOR");
