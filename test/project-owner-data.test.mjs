@@ -19,6 +19,42 @@ test("saved program records carry the owning operator and its exact field paths"
   assert.deepEqual(projectAssociations({ project: { id: projectId }, operator: { id: operatorId } }, context), []);
 });
 
+test("FundPilot saved programs[].institutionId confirms the operator that owns a project", () => {
+  const snapshot = {
+    programs: [
+      { id: "33", institutionId: 900, name: "Other project" },
+      { id: projectId, institutionId: Number(operatorId), name: "Expected project" },
+    ],
+    allRoundOptions: [{ programId: projectId, institutionId: 999 }],
+  };
+  const observations = projectAssociations(snapshot, {
+    ...context,
+    url: new URL("https://fundpilot.example/api/admin/funding/library"),
+    kind: "SERVER_PROJECT_JSON",
+  });
+  assert.deepEqual(observations, [
+    {
+      projectId, operatorId, kind: "SERVER_PROJECT_JSON", endpointPath: "/api/admin/funding/library",
+      projectFieldPath: "$.programs[1].id",
+      operatorFieldPath: "$.programs[1].institutionId",
+      authoritative: true,
+    },
+    {
+      projectId, operatorId: "999", kind: "SERVER_PROJECT_JSON", endpointPath: "/api/admin/funding/library",
+      projectFieldPath: "$.allRoundOptions[0].programId",
+      operatorFieldPath: "$.allRoundOptions[0].institutionId",
+      authoritative: false,
+    },
+  ].reverse());
+});
+
+test("institutionId does not confirm ownership outside saved program records", () => {
+  const sample = { programId: projectId, institutionId: operatorId };
+  const results = projectAssociations({ allRoundOptions: [sample], createForm: { program: sample } }, context);
+  assert.equal(results.length, 2);
+  assert.ok(results.every((r) => !r.authoritative));
+});
+
 test("form values and references in other records are observations only", () => {
   for (const payload of [
     { createForm: { program: saved } },
