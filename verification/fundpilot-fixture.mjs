@@ -46,7 +46,8 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
   const state = {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
-    loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false, showProjectCreateControl: false,
+    loseRoundResponse: false, expire: false, expandRound: false, firstVersionModal: false,
+    firstVersionOpens: 0, hideOperatorEdit: false, showProjectCreateControl: false,
     shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false, projectOwnerSurface: null,
   };
   let nextId = 700;
@@ -283,6 +284,17 @@ globalThis.readDetails=()=>{
           '</tbody></table>' + pagination : '<p>Brak operatorów</p>') + opaquePagination);
     }
     if (url.pathname === admin) {
+      if (state.firstVersionModal) {
+        const selected = state.rounds.find((r) => r.id === url.searchParams.get("roundId"));
+        const list = state.rounds.map((r) =>
+          '<button aria-label="Otwórz nabór ' + html(r.name) + '" onclick="location.href=\'' +
+          admin + '?roundId=' + r.id + '\'">' + html(r.name) + '</button>').join("");
+        const modal = selected ? '<div role="dialog" aria-label="Szczegóły naboru">' +
+          '<h2>' + html(selected.name) + '</h2><p>Nie utworzono jeszcze pierwszej wersji.</p>' +
+          '<button onclick="location.href=\'' + work(selected.id) +
+          '?firstVersion=1\'">Utwórz pierwszą wersję</button></div>' : "";
+        return send(field("round-search", "Szukaj naboru", "", "search") + (list || "<p>Brak naborów</p>") + modal);
+      }
       return send(field("round-search", "Szukaj naboru", "", "search") + (state.rounds.length ?
         state.rounds.map((r) => state.expandRound ?
           '<button aria-controls="panel-' + r.id + '" onclick="this.nextElementSibling.hidden=false">' +
@@ -343,7 +355,10 @@ globalThis.readDetails=()=>{
         '<button>Utwórz szkic i uzupełnij dane</button></form>');
     }
     const round = state.rounds.find((r) => work(r.id) === url.pathname);
-    if (round) return send(roundPage(round, url.searchParams.get("tab") === "documents"));
+    if (round) {
+      if (url.searchParams.get("firstVersion") === "1") state.firstVersionOpens++;
+      return send(roundPage(round, url.searchParams.get("tab") === "documents"));
+    }
     return send("<h1>Strona nie znaleziona</h1>", 404);
   });
   server.listen(0, listen);
