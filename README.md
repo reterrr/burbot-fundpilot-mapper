@@ -220,6 +220,31 @@ docker compose run --rm mapper --input /input/burbot-portable.json --mode apply 
 ```
 
 `plan` is the default. `plan`, `reconcile` and `verify` perform read-only FundPilot discovery.
+
+#### Optional maximum conditional funding rate
+
+Use `--funding-rate-policy maximum-conditional` to fill FundPilot's single numeric
+refund percentage with the **highest valid rate recorded in the Portable export**
+(prefer its explicit `refund_percent_max`, otherwise the highest other supplied
+percentage). This is an explicit opt-in; the default `strict` policy still blocks
+conditional funding rates. The mapper **does not claim that every applicant is
+entitled to the selected rate**. It prefixes the FundPilot notes with a warning
+that the number is an upper/conditional figure (`do N%`), carries over the other
+source percentages and eligibility conditions, and retains the original values
+in the mapping report.
+
+Missing, invalid or mutually contradictory rates remain blocked. Selecting this
+policy does not bypass operator, project, recruitment, document or ownership checks.
+A numeric maximum may influence FundPilot calculations; review the target's
+interpretation before using it as a guaranteed refund percentage.
+
+```sh
+npm start -- --input imports/my-import.json --data migration-data \
+  --namespace workspace --mode reconcile \
+  --funding-rate-policy maximum-conditional \
+  --out migration-output/reconcile-maximum
+```
+
 `apply` and `resume` require `--confirm-production` on `fundpilot.pl`. The
 shipped smoke fixture and inputs marked `synthetic: true` or `fixture: true`
 are rejected on that domain even with confirmation. A namespace scopes the
