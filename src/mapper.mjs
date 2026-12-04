@@ -3,7 +3,7 @@ import { resolve, basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { readPortableInput, normalizePortable, resolvePortableDependencies } from "./burbot/portable.mjs";
 import { BurbotApi } from "./burbot/mapper-api.mjs";
-import { connectFundPilot, inspectFundPilotProject } from "./fundpilot/browser.mjs";
+import { connectFundPilot, inspectFundPilotProject, inspectFundPilotRecruitments } from "./fundpilot/browser.mjs";
 import { buildPlan } from "./migration/planner.mjs";
 import { migrate, writeReports } from "./migration/run.mjs";
 import { Files, MiB } from "./migration/files.mjs";
@@ -15,6 +15,7 @@ import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
 
 const usage = `Usage: npm start -- [--input PATH] [--mode plan|reconcile|apply|verify|resume]
        npm start -- --inspect-project-owner ID [--headed] [--out DIR]
+       npm start -- --inspect-recruitments [--headed] [--out DIR]
 
 The default mode is plan. A single supported export in the input directory is selected automatically.
 
@@ -30,7 +31,8 @@ The default mode is plan. A single supported export in the input directory is se
   --operator-map PATH  JSON object of Portable operator keys to confirmed FundPilot ID strings
   --project-map PATH   JSON array of explicitly confirmed project and main-operator associations (read-only modes)
   --inspect-project-owner ID  Inspect one saved project with a read-only session
-  --headed              Show Chromium during the project inspection
+  --inspect-recruitments  Diagnose recruitment listing without migration
+  --headed              Show Chromium during a focused inspection
   --confirm-production  Explicit authorization for apply/resume on fundpilot.pl
 `;
 
@@ -101,6 +103,30 @@ async function runProjectInspection(options, origin, output) {
   if (report.result !== "PROJECT_OWNER_CONFIRMED") process.exitCode = report.problem ? 1 : 2;
 }
 
+async function runRecruitmentInspection(options, origin, output) {
+  if (options.mode !== "plan" || options["confirm-production"] ||
+      options["inspect-project-owner"] !== undefined) {
+    throw new MigrationError("INSPECTION_READ_ONLY", "Run recruitment inspection independently of migration and project inspection.");
+  }
+  let report;
+  try {
+    report = await inspectFundPilotRecruitments({
+      baseUrl: origin, authPath: options.auth, headed: options.headed,
+    });
+  } catch (error) {
+    report = { version: 1, result: "RECRUITMENT_INSPECTION_FAILED",
+      problem: diagnostic(error, "Could not inspect the recruitment catalogue.") };
+  }
+  const filename = "recruitment-catalogue.json";
+  await writeReports(output, { [filename]: report });
+  console.log("Recruitment catalogue | " + report.result +
+    (report.total !== undefined ? " | entries " + report.total : ""));
+  if (report.stage) console.log("Failed stage  " + report.stage + " | " + report.errorType);
+  if (report.problem) console.log(report.problem.code + " " + report.problem.message);
+  console.log("Report  " + join(output, filename));
+  if (report.result !== "RECRUITMENT_CATALOGUE_CONFIRMED") process.exitCode = report.problem ? 1 : 2;
+}
+
 async function main() {
   let options;
   try {
@@ -117,6 +143,7 @@ async function main() {
       "operator-map": { type: "string" },
       "project-map": { type: "string" },
       "inspect-project-owner": { type: "string" },
+       "inspect-recruitments": { type: "boolean" },
       headed: { type: "boolean" },
       "confirm-production": { type: "boolean" },
     } }));
@@ -135,8 +162,9 @@ async function main() {
     throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
   }
   const output = resolve(options.out);
+  if (options["inspect-recruitments"]) return runRecruitmentInspection(options, target.origin, output);
   if (options["inspect-project-owner"] !== undefined) return runProjectInspection(options, target.origin, output);
-  if (options.headed) throw new MigrationError("INVALID_OPTIONS", "Use --headed with --inspect-project-owner.");
+  if (options.headed) throw new MigrationError("INVALID_OPTIONS", "Use --headed with a focused inspection.");
   const readOnly = ["plan", "reconcile", "verify"].includes(options.mode);
   if (!readOnly && options["project-map"] !== undefined) {
     throw new MigrationError("INVALID_PROJECT_MAP", "Confirm project mappings in a read-only run before resuming.");
