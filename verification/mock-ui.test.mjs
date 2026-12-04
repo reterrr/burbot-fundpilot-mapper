@@ -218,12 +218,18 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   app.state.rounds.push({ id: "280", operatorId, name: "Different round", versioned: true,
     official: "OTHER/2026", values: { programId: projectId },
     files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } });
+  // Duplicate names are permitted in FundPilot. Before the fix, restoring the
+  // first modal failed because getByRole('button', {name}) returned two rows.
+  app.state.rounds.push({ id: "281", operatorId, name: round.data.external_number, versioned: true,
+    official: "DIFFERENT/2026", values: { programId: projectId },
+    files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } });
   await app.put(batch);
   const result = await app.run("reconcile");
   const existing = result.reconciliation.find((row) => row.entityType === "RECRUITMENT");
   assert.equal(existing.status, "EXISTS", JSON.stringify(existing));
   assert.equal(existing.target.id, recruitmentId);
   assert.equal(app.state.firstVersionOpens, 1, "only the active modal's button must open its editor");
+  assert.equal(app.state.rounds.length, 3, "the namesake recruitment stays a distinct saved record");
   assert.equal(app.state.writes.length, 0, "discovery must never submit a new version");
 });
 
