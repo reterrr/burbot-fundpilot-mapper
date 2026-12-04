@@ -94,16 +94,21 @@ export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed }
   const { remote, close } = await connectFundPilot({ baseUrl, authPath, readOnly: true,
     checkOperatorPage: false, browserOptions: { headless: !headed } });
   let stage = "START";
+  let diagnostics = null;
   try {
     const rows = await identityLists.listRecruitments(remote.page, remote.origin,
-      { onStep: (next) => { stage = next; } });
+      { onStep: (next, summary) => {
+        stage = next;
+        if (summary) diagnostics = summary;
+      } });
     return { version: 1, result: "RECRUITMENT_CATALOGUE_CONFIRMED", total: rows.length };
   } catch (error) {
     // Never persist raw Playwright errors: they can contain app text and URLs.
     const errorType = error instanceof MigrationError ? error.code :
       error?.name === "TimeoutError" ? "PLAYWRIGHT_TIMEOUT" :
       error instanceof TypeError ? "TYPE_ERROR" : "UNEXPECTED_BROWSER_ERROR";
-    return { version: 1, result: "RECRUITMENT_CATALOGUE_FAILED", stage, errorType };
+    return { version: 1, result: "RECRUITMENT_CATALOGUE_FAILED", stage, errorType,
+      ...(diagnostics && { diagnostics }) };
   } finally {
     await close();
   }

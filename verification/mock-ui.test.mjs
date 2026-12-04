@@ -202,6 +202,7 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   // Production may expose a duplicate visible action outside the selected modal.
   // Selecting the wrong one would navigate to a different saved recruitment.
   app.state.duplicateFirstVersionAction = true;
+  app.state.unmarkedFirstVersionOverlay = true; // Real FundPilot overlay may have no dialog role.
   app.state.operators.push({ id: operatorId, name: operator.data.name, website: operator.data.website,
     email: operator.contacts[0].value, phone: operator.contacts[1].value });
   app.state.projects.push({ id: projectId, name: project.data.name, operatorId });
