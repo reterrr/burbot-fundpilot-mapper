@@ -320,7 +320,7 @@ function roundPointer(page, href) {
 // role=dialog. When multiple actions are visible, locate the one near the exact
 // selected round heading, rather than relying on dialog roles or DOM order.
 // The read-only DOM probe returns only integer distances, never page text.
-async function firstVersionAction(actions, roundName) {
+async function selectRoundAction(actions, roundName) {
   const distances = await actions.evaluateAll((buttons, selected) => {
     const normalize = (value) => String(value ?? "").trim().replace(/\s+/gu, " ").toLocaleLowerCase("pl-PL");
     return buttons.map((button) => {
@@ -358,11 +358,13 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
   onStep("RESET_OPERATOR_FILTER");
   await chooseAll(page, "Operator");
   onStep("ENUMERATE_ROWS");
+  let examinedRows = 0;
   return catalogue(page, {
     items: () => button(page, openRound),
     empty: page.getByText(/^(?:Brak naborów|Nie znaleziono naborów)[.!]?$/iu),
     collect: async (row) => {
-      onStep("READ_ROW");
+      const rowPosition = ++examinedRows;
+      onStep("READ_ROW", { rowPosition });
       const operatorId = numericId(await row.getAttribute("data-operator-id"));
       const id = numericId(await row.getAttribute("data-round-id"));
       const name = (await row.getAttribute("aria-label") ?? await row.innerText()).replace(openRound, "").trim();
@@ -386,8 +388,8 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
         // The live overlay may lack role=dialog; a nested dialog or another
         // visible card can also contain a matching button. Anchor duplicate
         // actions to the exact selected round title, not a global .first().
-        const selection = await firstVersionAction(firstVersionButtons, name);
-        onStep("WAIT_ROUND_ACTION", { ...selection.diagnostic, roundIdPresent: Boolean(modalRoundId) });
+        const selection = await selectRoundAction(firstVersionButtons, name);
+        onStep("WAIT_ROUND_ACTION", { rowPosition, ...selection.diagnostic, roundIdPresent: Boolean(modalRoundId) });
         if (!modalRoundId || !selection.action) {
           throw new MigrationError("FIRST_VERSION_ACTION_AMBIGUOUS",
             "Cannot select the first-version action for this exact FundPilot recruitment.");
@@ -413,22 +415,40 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
         }
         return { ...pointer, name, operatorId };
       }
-      // Older records use the expanded panel and 'Zmień warunki i źródła'.
-      onStep("WAIT_EDITOR");
-      await edit.first().waitFor();
-      if (await edit.count() !== 1) {
-        throw new MigrationError("INCOMPLETE_LOOKUP", "More than one editor is visible for the selected recruitment.");
+      // Older/versioned rounds expose 'Zmień warunki i źródła'. The live UI
+      // can show several such buttons with no aria-controls, so apply the
+      // same exact-title association as for unversioned first-version modals.
+      onStep("WAIT_EDITOR", { rowPosition });
+      await edit.first().waitFor({ state: "visible" });
+      const editorSelection = await selectRoundAction(edit, name);
+      const selectedUrl = new URL(page.url());
+      const modalRoundId = selectedUrl.origin === origin && selectedUrl.pathname === PATH.funding
+        ? numericId(selectedUrl.searchParams.get("roundId")) : null;
+      onStep("WAIT_EDITOR", { rowPosition, ...editorSelection.diagnostic,
+        roundIdPresent: Boolean(modalRoundId) });
+      if (!editorSelection.action) {
+        throw new MigrationError("ROUND_EDITOR_ACTION_AMBIGUOUS",
+          "Cannot identify one edit action for the selected FundPilot recruitment.");
       }
-      const href = await edit.getAttribute("href");
+      const selectedEdit = editorSelection.action;
+      const href = await selectedEdit.getAttribute("href");
       const relatedOperator = operatorId ?? await operatorFrom(panel, page);
       let pointer = roundPointer(page, href);
+      if (pointer && modalRoundId && pointer.id !== modalRoundId) {
+        throw new MigrationError("ROUND_EDITOR_ID_MISMATCH",
+          "The selected editor link does not match the opened recruitment.");
+      }
       if (!pointer) {
         const previousUrl = page.url();
-        onStep("OPEN_EDITOR");
-        await edit.click();
-        await page.waitForURL((url) => roundPattern.test(url.pathname));
+        onStep("OPEN_EDITOR", { rowPosition });
+        await selectedEdit.click();
+        await page.waitForURL((url) => url.origin === origin && roundPattern.test(url.pathname));
         pointer = roundPointer(page, page.url());
-        onStep("RESTORE_LIST");
+        if (!pointer || (modalRoundId && pointer.id !== modalRoundId)) {
+          throw new MigrationError("ROUND_EDITOR_ID_MISMATCH",
+            "The opened editor does not match the selected recruitment.");
+        }
+        onStep("RESTORE_LIST", { rowPosition });
         await navigate(page, previousUrl, origin);
         await page.getByRole("searchbox", { name: "Szukaj naboru" }).waitFor();
         if (await visible(button(page, "Otwórz nabór " + name)) !== 1) {

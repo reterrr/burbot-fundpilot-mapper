@@ -47,7 +47,8 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, firstVersionModal: false,
-    firstVersionOpens: 0, duplicateFirstVersionAction: false, unmarkedFirstVersionOverlay: false,
+    firstVersionOpens: 0, duplicateFirstVersionAction: false, duplicateEditorAction: false,
+    unmarkedFirstVersionOverlay: false,
     hideOperatorEdit: false, showProjectCreateControl: false,
     shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false, projectOwnerSurface: null,
   };
@@ -290,14 +291,18 @@ globalThis.readDetails=()=>{
         const list = state.rounds.map((r) =>
           '<button aria-label="Otwórz nabór ' + html(r.name) + '" onclick="location.href=\'' +
           admin + '?roundId=' + r.id + '\'">' + html(r.name) + '</button>').join("");
+        const selectedActionName = selected?.versioned ? "Zmień warunki i źródła" : "Utwórz pierwszą wersję";
+        const selectedActionUrl = selected?.versioned ? work(selected.id) : work(selected?.id) + "?firstVersion=1";
         const modal = selected ? '<div ' + (state.unmarkedFirstVersionOverlay ? "" :
           'role="dialog" aria-label="Szczegóły naboru"') + '>' +
-          '<h2>' + html(selected.name) + '</h2><p>Nie utworzono jeszcze pierwszej wersji.</p>' +
-          '<button onclick="location.href=\'' + work(selected.id) +
-          '?firstVersion=1\'">Utwórz pierwszą wersję</button></div>' : "";
-        const extraAction = selected && state.duplicateFirstVersionAction ?
+          '<h2>' + html(selected.name) + '</h2>' +
+          (selected.versioned ? "" : '<p>Nie utworzono jeszcze pierwszej wersji.</p>') +
+          '<button onclick="location.href=\'' + selectedActionUrl +
+          '\'">' + selectedActionName + '</button></div>' : "";
+        const hasDuplicate = selected?.versioned ? state.duplicateEditorAction : state.duplicateFirstVersionAction;
+        const extraAction = selected && hasDuplicate ?
           '<button type="button" onclick="location.href=\'' + work("999") +
-          '\'">Utwórz pierwszą wersję</button>' : "";
+          '\'">' + selectedActionName + '</button>' : "";
         return send(field("round-search", "Szukaj naboru", "", "search") +
           (list || "<p>Brak naborów</p>") + extraAction + modal);
       }

@@ -199,6 +199,7 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   const projectId = "62";
   const recruitmentId = "279";
   app.state.firstVersionModal = true;
+  app.state.duplicateEditorAction = true;
   // Production may expose a duplicate visible action outside the selected modal.
   // Selecting the wrong one would navigate to a different saved recruitment.
   app.state.duplicateFirstVersionAction = true;
@@ -208,6 +209,11 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   app.state.projects.push({ id: projectId, name: project.data.name, operatorId });
   app.state.rounds.push({ id: recruitmentId, operatorId, name: round.data.external_number,
     official: round.data.source_number, values: { programId: projectId },
+    files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } });
+  // A later, already-versioned round uses the edit action in a modal and
+  // has an unrelated identically named edit button elsewhere on the page.
+  app.state.rounds.push({ id: "280", operatorId, name: "Different round", versioned: true,
+    official: "OTHER/2026", values: { programId: projectId },
     files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } });
   await app.put(batch);
   const result = await app.run("reconcile");
