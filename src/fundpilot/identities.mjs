@@ -365,7 +365,7 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
           dialogCount === 1 ? dialogWithAction : page;
         const firstVersion = button(scope, "Utwórz pierwszą wersję").filter({ visible: true });
         const actionCount = await firstVersion.count();
-        if (!modalRoundId || activeCount > 1 || dialogCount > 1 ||
+        if (!modalRoundId || activeCount > 1 || (activeCount !== 1 && dialogCount > 1) ||
             actionCount !== 1) {
           throw new MigrationError("FIRST_VERSION_ACTION_AMBIGUOUS",
             "Cannot identify one first-version action in the selected FundPilot recruitment dialog.");
