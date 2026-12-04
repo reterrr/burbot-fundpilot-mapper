@@ -341,11 +341,17 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
       const panelId = await row.getAttribute("aria-controls");
       onStep("EXPAND_ROW");
       await row.click();
-      const modal = new URL(page.url());
-      const modalRoundId = modal.origin === origin && modal.pathname === PATH.funding
-        ? numericId(modal.searchParams.get("roundId")) : null;
+      const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
+      const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
       const firstVersion = button(page, "Utwórz pierwszą wersję").filter({ visible: true });
+      onStep("WAIT_ROUND_ACTION");
+      await firstVersion.or(edit).first().waitFor({ state: "visible" });
       if (await firstVersion.count()) {
+        // Next.js can render the modal before its roundId query is committed.
+        // Wait for that URL and never infer identity from the modal title.
+        await page.waitForURL((url) => url.origin === origin && url.pathname === PATH.funding &&
+          Boolean(numericId(url.searchParams.get("roundId"))));
+        const modalRoundId = numericId(new URL(page.url()).searchParams.get("roundId"));
         // This is the recorded unversioned-round workflow: the modal opens an
         // editor; a version is assigned only on SAVE. Never submit that form
         // during identity discovery. The read-only request guard still blocks POST.
@@ -372,8 +378,6 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
         return { ...pointer, name, operatorId };
       }
       // Older records use the expanded panel and 'Zmień warunki i źródła'.
-      const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
-      const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
       onStep("WAIT_EDITOR");
       await edit.first().waitFor();
       if (await edit.count() !== 1) {
