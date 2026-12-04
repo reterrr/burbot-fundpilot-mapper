@@ -316,6 +316,34 @@ function roundPointer(page, href) {
   return targetUrl(href, page, roundPattern);
 }
 
+// FundPilot can render an unversioned round in a plain overlay, not necessarily
+// role=dialog. When multiple actions are visible, locate the one near the exact
+// selected round heading, rather than relying on dialog roles or DOM order.
+// The read-only DOM probe returns only integer distances, never page text.
+async function firstVersionAction(actions, roundName) {
+  const distances = await actions.evaluateAll((buttons, selected) => {
+    const normalize = (value) => String(value ?? "").trim().replace(/\s+/gu, " ").toLocaleLowerCase("pl-PL");
+    return buttons.map((button) => {
+      let parent = button.parentElement;
+      for (let distance = 1; parent && parent !== document.body; distance++, parent = parent.parentElement) {
+        const heading = parent.querySelectorAll("h1,h2,h3,h4,h5,h6,[role='heading']");
+        if ([...heading].some((item) => normalize(item.textContent) === normalize(selected))) return distance;
+      }
+      return null;
+    });
+  }, roundName);
+  if (distances.length === 1) return { action: actions.first(),
+    diagnostic: { visibleActions: 1, titleMatches: Number(distances[0] !== null), method: "UNIQUE_ACTION" } };
+  const ranked = distances.map((distance, index) => ({ index, distance }))
+    .filter((entry) => entry.distance !== null).sort((a, b) => a.distance - b.distance);
+  const diagnostic = { visibleActions: distances.length, titleMatches: ranked.length,
+    closestTitleMatches: ranked.length ? ranked.filter((r) => r.distance === ranked[0].distance).length : 0 };
+  if (ranked.length && (!ranked[1] || ranked[0].distance < ranked[1].distance)) {
+    return { action: actions.nth(ranked[0].index), diagnostic: { ...diagnostic, method: "SELECTED_ROUND_TITLE" } };
+  }
+  return { action: null, diagnostic: { ...diagnostic, method: "AMBIGUOUS" } };
+}
+
 async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
   const pattern = /^Zmień warunki i źródła$/u;
   onStep("NAVIGATE_FUNDING");
@@ -352,24 +380,16 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
         await page.waitForURL((url) => url.origin === origin && url.pathname === PATH.funding &&
           Boolean(numericId(url.searchParams.get("roundId"))));
         const modalRoundId = numericId(new URL(page.url()).searchParams.get("roundId"));
-        // A page may contain more than one visible 'Utwórz pierwszą wersję'
-        // action. Select the button inside the ACTIVE dialog, never the first
-        // global match (which could refer to a different round).
-        const modalWithAction = page.locator('[role="dialog"][aria-modal="true"]')
-          .filter({ visible: true, has: firstVersionButtons });
-        const dialogWithAction = page.getByRole("dialog")
-          .filter({ visible: true, has: firstVersionButtons });
-        const activeCount = await modalWithAction.count();
-        const dialogCount = await dialogWithAction.count();
-        const scope = activeCount === 1 ? modalWithAction :
-          dialogCount === 1 ? dialogWithAction : page;
-        const firstVersion = button(scope, "Utwórz pierwszą wersję").filter({ visible: true });
-        const actionCount = await firstVersion.count();
-        if (!modalRoundId || activeCount > 1 || (activeCount !== 1 && dialogCount > 1) ||
-            actionCount !== 1) {
+        // The live overlay may lack role=dialog; a nested dialog or another
+        // visible card can also contain a matching button. Anchor duplicate
+        // actions to the exact selected round title, not a global .first().
+        const selection = await firstVersionAction(firstVersionButtons, name);
+        onStep("WAIT_ROUND_ACTION", { ...selection.diagnostic, roundIdPresent: Boolean(modalRoundId) });
+        if (!modalRoundId || !selection.action) {
           throw new MigrationError("FIRST_VERSION_ACTION_AMBIGUOUS",
-            "Cannot identify one first-version action in the selected FundPilot recruitment dialog.");
+            "Cannot select the first-version action for this exact FundPilot recruitment.");
         }
+        const firstVersion = selection.action;
         // Opening an editor is GET-only; assigning a version requires SAVE.
         // The read-only request guard blocks any unexpected write request.
         onStep("OPEN_FIRST_VERSION");
