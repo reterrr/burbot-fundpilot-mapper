@@ -326,6 +326,9 @@ async function firstVersionAction(actions, roundName) {
     return buttons.map((button) => {
       let parent = button.parentElement;
       for (let distance = 1; parent && parent !== document.body; distance++, parent = parent.parentElement) {
+        // A page-level <main> also contains headings from unrelated modals.
+        // Never allow such a container to associate a button with the wrong round.
+        if (parent.matches("main,[role='main'],#__next,#root,html")) continue;
         const heading = parent.querySelectorAll("h1,h2,h3,h4,h5,h6,[role='heading']");
         if ([...heading].some((item) => normalize(item.textContent) === normalize(selected))) return distance;
       }
