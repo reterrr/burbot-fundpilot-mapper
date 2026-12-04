@@ -90,6 +90,25 @@ export async function inspectFundPilotProject({ baseUrl, authPath, projectId, he
   }
 }
 
+export async function inspectFundPilotRecruitments({ baseUrl, authPath, headed }) {
+  const { remote, close } = await connectFundPilot({ baseUrl, authPath, readOnly: true,
+    checkOperatorPage: false, browserOptions: { headless: !headed } });
+  let stage = "START";
+  try {
+    const rows = await identityLists.listRecruitments(remote.page, remote.origin,
+      { onStep: (next) => { stage = next; } });
+    return { version: 1, result: "RECRUITMENT_CATALOGUE_CONFIRMED", total: rows.length };
+  } catch (error) {
+    // Never persist raw Playwright errors: they can contain app text and URLs.
+    const errorType = error instanceof MigrationError ? error.code :
+      error?.name === "TimeoutError" ? "PLAYWRIGHT_TIMEOUT" :
+      error instanceof TypeError ? "TYPE_ERROR" : "UNEXPECTED_BROWSER_ERROR";
+    return { version: 1, result: "RECRUITMENT_CATALOGUE_FAILED", stage, errorType };
+  } finally {
+    await close();
+  }
+}
+
 export class FundPilot {
   constructor(context, page, origin, readOnly) {
     this.context = context;

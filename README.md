@@ -157,6 +157,21 @@ and ambiguous associations as observations for review. An inconclusive
 inspection or conflicting evidence exits with status 2. A session or
 navigation error exits with status 1 and describes the error in the report.
 
+### Inspect the recruitment catalogue
+
+If multiple recruitments fail with generic `LOOKUP_FAILED`, inspect the shared
+recruitment list without a full Portable migration:
+
+```sh
+npm start -- --inspect-recruitments --headed --auth .auth/fundpilot.json \
+  --out migration-output/inspect-recruitments
+```
+
+This is read-only and does not open the migration registry. The report
+`recruitment-catalogue.json` contains the failing list stage and a sanitized
+error type, or the number of records enumerated. Raw Playwright
+exception messages, credentials, and server response bodies are not saved.
+
 ### Apply, verify and resume
 
 For an interrupted production migration, complete [production project reconciliation](#production-project-reconciliation)
