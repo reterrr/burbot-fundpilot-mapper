@@ -24,7 +24,9 @@ function trustedTarget(url, baseUrl) {
 function reviewLinks(row, baseUrl) {
   const links = [];
   if (row.target?.url) links.push(row.target.url);
+  if (row.projectVerification?.targetProjectUrl) links.push(row.projectVerification.targetProjectUrl);
   for (const candidate of row.lookup?.candidates ?? []) if (candidate.url) links.push(candidate.url);
+  for (const candidate of row.projectVerification?.previousCandidates ?? []) if (candidate.url) links.push(candidate.url);
   const unique = [...new Set(links.map((url) => trustedTarget(url, baseUrl)).filter(Boolean))];
   if (unique.length) return unique.map((url) => ({ label: "FundPilot record/candidate", url }));
   const parent = trustedTarget(row.parentUrl, baseUrl);
@@ -83,9 +85,19 @@ export function formatMigrationReview(reports, { baseUrl, limit = 30 } = {}) {
       parts.push("- " + row.status + " " + row.entityType + " " + safe(sourceIssue(row)));
       if (row.file?.name) parts.push("  File  " + safe(row.file.name));
       parts.push("  " + safe(problemText(row)));
+      const project = row.projectVerification;
+      if (project) {
+        parts.push("  Expected operator  " + safe(project.sourceOperatorKey) +
+          (project.targetOperatorId ? " | FundPilot " + safe(project.targetOperatorId) : ""));
+        parts.push("  Project exists  " + (project.projectExists === null ? "UNKNOWN" : project.projectExists ? "YES" : "NO") +
+          " | Ownership confirmed  " + (project.ownershipConfirmed ? "YES" : "NO"));
+        if (project.requiredAction) parts.push("  Required action  " + project.requiredAction);
+      }
       const source = webUrl(row.file?.originalUrl ?? row.sourceUrl);
       if (source) parts.push("  Original URL  " + source.href);
       for (const link of linksFor(row)) parts.push("  " + link.label + "  " + link.url);
+      const operatorUrl = trustedTarget(project?.expectedOperator?.url, baseUrl);
+      if (operatorUrl) parts.push("  Expected FundPilot operator  " + operatorUrl);
     }
     if (direct.length > selected.length) parts.push("  … " + (direct.length - selected.length) + " more direct issues in issues.json.");
     if (dependent.length) {

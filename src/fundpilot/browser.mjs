@@ -1,15 +1,38 @@
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
-import { diagnostic, MigrationError, webUrl } from "../migration/support.mjs";
+import { diagnostic, MigrationError, normalized, webUrl } from "../migration/support.mjs";
 import { findExistingOperator, findExistingOperatorProject, findExistingRecruitment, findExistingSharedProject,
-  identityLists, operatorControls, operatorPattern, roundControls, roundPattern } from "./identities.mjs";
+  identityLists, operatorControls, operatorPattern, projectOptions, roundControls, roundPattern } from "./identities.mjs";
 import { inspectDetail, linkRoundProject, writeDetail } from "./details.mjs";
-import { PATH, button, labeled, navigate, populate, settled, targetUrl, textControl } from "./page.mjs";
+import { PATH, button, labeled, navigate, numericId, populate, projectTarget, projectTargetFromUrl,
+  settled, targetUrl, textControl } from "./page.mjs";
 
 const reads = new Set(["GET", "HEAD", "OPTIONS"]);
+const rejected = new Set([400, 401, 403, 405, 413, 415, 422]);
 const writable = (url) => url.pathname.startsWith("/api/") ||
   url.pathname.startsWith("/dashboard/admin/funding") ||
   url.pathname.startsWith("/dashboard/funding/library");
+
+async function responseJson(response) {
+  if (!/^application\/json(?:\s*;|$)/iu.test(response.headers()["content-type"] ?? "")) return null;
+  return response.json().catch(() => null);
+}
+
+async function observeProjectResponse(response, origin, name, observe) {
+  const location = projectTargetFromUrl(response.headers().location, origin, response.url());
+  if (location) await observe(location, { kind: "CREATE_LOCATION", created: response.status() === 201 });
+  const body = await responseJson(response);
+  const redirect = projectTargetFromUrl(body?.redirect, origin);
+  if (redirect && redirect.id !== location?.id) await observe(redirect, { kind: "CREATE_REDIRECT" });
+  // Interpret a JSON resource only when a 201 response identifies that project
+  // via a project URL and the body identifies the submitted project by name.
+  const id = numericId(body?.id);
+  const operatorId = numericId(body?.operatorId);
+  if (response.status() === 201 && (location || redirect) && id && operatorId &&
+      typeof body.name === "string" && normalized(body.name) === normalized(name)) {
+    await observe(projectTarget(origin, id), { kind: "CREATE_RESPONSE", operatorId, created: true });
+  }
+}
 
 export async function storageState(path) {
   try {
@@ -92,7 +115,7 @@ export class FundPilot {
     });
   }
 
-  async submit(control, before) {
+  async submit(control, before, onResponse) {
     if (this.readOnly) throw new MigrationError("READ_ONLY", "This run cannot submit FundPilot forms.");
     await control.waitFor();
     if (await control.count() !== 1 || await control.isDisabled()) {
@@ -104,18 +127,22 @@ export class FundPilot {
     await before();
     this.submitting = true;
     try {
-      const [response] = await Promise.all([
-        this.page.waitForResponse((response) => {
-          const url = new URL(response.url());
-          return !reads.has(response.request().method()) && url.origin === this.origin && writable(url);
-        }, { timeout: 20_000 }),
-        control.click(),
-      ]);
-      if (response.status() < 200 || response.status() >= 400) {
-        throw new MigrationError("SAVE_REJECTED", "FundPilot did not accept the write. Review the saved draft and its checkpoint.");
-      }
-      // A fetch can trigger a document navigation that discards its response body.
-      // Confirmation comes from reopening the record after the accepted response.
+      const receive = this.page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return !reads.has(response.request().method()) && url.origin === this.origin && writable(url);
+      }, { timeout: 20_000 }).then(async (response) => {
+        if (response.status() < 200 || response.status() >= 400) {
+          if (rejected.has(response.status())) {
+            throw new MigrationError("WRITE_REJECTED", "FundPilot rejected the draft write (HTTP " + response.status() + ").");
+          }
+          throw new MigrationError("WRITE_OUTCOME_UNKNOWN", "FundPilot returned HTTP " + response.status() +
+            " and the draft write may have reached the server.");
+        }
+        await onResponse?.(response);
+      });
+      const [response, click] = await Promise.allSettled([receive, control.click()]);
+      if (response.status === "rejected") throw response.reason;
+      if (click.status === "rejected") throw click.reason;
       await settled(this.page);
     } finally {
       this.submitting = false;
@@ -133,7 +160,9 @@ export class FundPilot {
       }
       if (operation.entityType === "OPERATOR_PROJECT") {
         return findExistingOperatorProject(page, { ...payload, code: operation.payload.code },
-          context.operator?.id, { origin, mapped, operator: context.operator, otherMapped: request.otherProjectMapped,
+          context.operator?.id, { origin, mapped, pending: Boolean(entry?.pending),
+            writeEvidence: entry?.projectWrite?.evidence, confirmation: entry?.projectConfirmation,
+            manual: request.projectOverride, otherMapped: request.otherProjectMapped,
             ...this.identityOptions("libraryEntries", "readProjectOwnership") });
       }
       if (operation.entityType === "SHARED_PROJECT_RELATIONSHIP") {
@@ -164,13 +193,26 @@ export class FundPilot {
       if (target) await observed({ ...target, scope: "", owned: true });
     } else if (operation.entityType === "OPERATOR_PROJECT") {
       await navigate(page, PATH.library, origin);
+      const entries = await projectOptions(page);
+      if (entries.some(({ label }) => normalized(label) === normalized(payload.name))) {
+        throw new MigrationError("PROJECT_IDENTITY_UNCONFIRMED", "The project catalogue changed before submission. Run discovery again.");
+      }
+      const knownIds = new Set(entries.map(({ value }) => value));
+      let captured = false;
+      const observe = async (target, evidence) => {
+        if (!target || knownIds.has(target.id)) return;
+        await observed({ ...target, scope: context.operator.id }, { ...evidence, projectId: target.id });
+        captured = true;
+      };
       await page.getByText("Dodaj projekt operatora", { exact: true }).click();
       const operator = labeled(page, "Operator finansujący").filter({ visible: true });
       const name = textControl(page, "Nazwa projektu operatora");
       await name.waitFor();
       await populate(page, { operator: () => operator, name: () => name },
         { operator: context.operator.id, name: payload.name });
-      await submit(button(page, "Dodaj projekt"));
+      await this.submit(button(page, "Dodaj projekt"), before,
+        (response) => observeProjectResponse(response, origin, payload.name, observe));
+      if (!captured) await observe(projectTargetFromUrl(page.url(), origin), { kind: "CREATE_NAVIGATION" });
     } else if (operation.entityType === "RECRUITMENT") {
       let target = lookup.canContinue ? lookup.target : null;
       if (!target) {
@@ -178,8 +220,23 @@ export class FundPilot {
         await roundControls.name(page).waitFor();
         await populate(page, roundControls, { operatorId: context.operator.id, name: payload.name,
           official: payload.official });
-        await submit(button(page, "Utwórz szkic i uzupełnij dane"));
-        const pointer = targetUrl(page.url(), page, roundPattern);
+        let pointer;
+        const observeRound = async (href) => {
+          const observedRound = targetUrl(href, page, roundPattern);
+          if (!observedRound) return;
+          if (pointer && pointer.id !== observedRound.id) {
+            throw new MigrationError("ROUND_CREATE_UNCONFIRMED", "FundPilot returned different IDs for the new recruitment draft.");
+          }
+          if (!pointer) {
+            pointer = observedRound;
+            await observed({ ...pointer, scope: context.operator.id });
+          }
+        };
+        await this.submit(button(page, "Utwórz szkic i uzupełnij dane"), before, async (response) => {
+          await observeRound(response.headers().location);
+          await observeRound((await responseJson(response))?.redirect);
+        });
+        await observeRound(page.url());
         const result = await findExistingRecruitment(page, payload, context.operator.id, {
           origin, pending: true, project: context.project, mapped: pointer,
         });

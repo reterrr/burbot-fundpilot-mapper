@@ -65,8 +65,8 @@ test("an identity-only recovered parent reuses prior mappings without resetting 
   const registry = await loadRegistry(directory, "known-target");
   t.after(async () => { registry.close(); await rm(directory, { recursive: true, force: true }); });
   const original = { ...project, data: { ...project.data, notes: "Existing project notes" } };
-  const remote = { lookup: async ({ operation }) => ({ status: "FOUND_EXACT",
-    target: { id: operation.entityType, scope: "scope" } }) };
+  const remote = { lookup: async ({ operation, context }) => ({ status: "FOUND_EXACT",
+    target: { id: operation.entityType, scope: context.operator?.id ?? "" } }) };
   const run = (document, resolved) => migrate({ plan: buildPlan(normalizePortable(document, resolved)).plan,
     remote, registry, mode: "plan" });
   const first = await run(portable([operator, original, round]));

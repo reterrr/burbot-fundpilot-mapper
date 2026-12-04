@@ -9,7 +9,26 @@ export const PATH = {
   library: "/dashboard/funding/library",
   conditions: (id) => "/dashboard/admin/funding/rounds/" + id + "/conditions",
 };
-export const numericId = (id) => /^\d{1,20}$/u.test(id ?? "") && !/^0+$/u.test(id) ? String(id) : null;
+export const numericId = (id) => (typeof id === "string" || Number.isSafeInteger(id)) &&
+  /^\d{1,20}$/u.test(id) && !/^0+$/u.test(id) ? String(id) : null;
+
+export function projectTarget(origin, id) {
+  return { id, url: new URL(PATH.library + "?programId=" + id, origin).href };
+}
+
+export function projectTargetFromUrl(value, origin, base = origin) {
+  if (typeof value !== "string" || !value) return null;
+  try {
+    const url = webUrl(new URL(value, base));
+    const ids = url?.searchParams.getAll("programId");
+    if (url?.origin === origin && url.pathname === PATH.library && ids.length === 1 && numericId(ids[0])) {
+      return projectTarget(origin, ids[0]);
+    }
+  } catch {
+    // The response need not contain a project link.
+  }
+  return null;
+}
 
 export const textControl = (scope, name) => scope.getByRole("textbox", { name, exact: typeof name === "string" });
 export const labeled = (scope, name) => scope.getByLabel(name, { exact: typeof name === "string" })
@@ -101,7 +120,7 @@ export async function selectOptions(locator) {
   return locator.locator("option").evaluateAll((options) => options.map((o) => ({
     value: o.value, label: o.label.trim(),
     operatorId: o.dataset.operatorId ?? o.closest("optgroup")?.dataset.operatorId,
-    operatorName: o.closest("optgroup")?.label,
+    groupOperatorId: o.closest("optgroup")?.dataset.operatorId,
     code: o.dataset.projectCode,
     members: o.dataset.projectIds,
     disabled: o.disabled || Boolean(o.closest("optgroup")?.disabled),

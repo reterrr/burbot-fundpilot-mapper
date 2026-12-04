@@ -34,7 +34,7 @@ if(form){
    const custom=globalThis.readDetails?.()||{};
    const response=await fetch('/api/'+form.dataset.write,{method:'POST',
        headers:{'content-type':'application/json'},body:JSON.stringify({...payload,...custom})});
-   if(!response.ok)return;
+   if(!response.ok || response.status===204)return;
    const result=await response.json();
    if(result.redirect) location.href=result.redirect;
  });
@@ -47,12 +47,13 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false, showProjectCreateControl: false,
-    shareProjectFiles: false,
+    shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false,
   };
   let nextId = 700;
   const newId = () => String(++nextId);
   const operatorOptions = () => [["", "Wybierz"], ...state.operators.map((row) => [row.id, row.name])];
-  const projectOptions = () => [["", "Wybierz"], ...state.projects.map((p) => [p.id, p.name, p.operatorId])];
+  const projectOptions = () => [["", "Wybierz"], ...state.projects.map((p) =>
+    [p.id, p.name, state.hideProjectOwner ? undefined : p.operatorId])];
   const availableFiles = (round) => state.shareProjectFiles && round.values.programId ?
     state.rounds.filter((other) => other.operatorId === round.operatorId &&
       other.values.programId === round.values.programId).flatMap(({ files }) => files) : round.files;
@@ -216,9 +217,20 @@ globalThis.readDetails=()=>{
         }
         redirect = operatorPath(operator.id);
       } else if (action === "project") {
+        if (state.projectResponse === "rejected") return res.writeHead(422).end();
         const project = { ...data, id: newId() };
         state.projects.push(project);
         redirect = library + "?programId=" + project.id;
+        if (state.afterProjectCreate) {
+          await state.afterProjectCreate();
+          return;
+        }
+        if (state.projectResponse === "opaque") return res.writeHead(204).end();
+        if (state.projectResponse === "unknown") return res.writeHead(503).end();
+        if (state.projectResponse === "location" || state.projectResponse === "resource") {
+          return res.writeHead(201, { "content-type": "application/json", location: redirect })
+            .end(JSON.stringify(state.projectResponse === "resource" ? project : {}));
+        }
       } else if (action === "round") {
         const round = { ...data, id: newId(), values: {}, files: [], docs: [], variants: [],
           geo: { OBEJMUJE: [], WYKLUCZA: [] } };
@@ -290,14 +302,15 @@ globalThis.readDetails=()=>{
     if (url.pathname === library) {
       if (state.projectFailure) return send("Service unavailable", 503);
       const selected = state.projects.find((project) => project.id === url.searchParams.get("programId"));
-      const evidence = selected?.verifiedOperatorId ? '<section role="region" aria-label="Projekt operatora">' +
-        '<a href="' + operatorPath(selected.verifiedOperatorId) + '">Potwierdzony operator</a></section>' : "";
+      const evidence = selected?.verifiedOperatorId ?
+        '<a href="' + operatorPath(selected.verifiedOperatorId) + '">Potwierdzony operator</a>' : "";
       const ownerChoice = choice("operatorId", "Operator finansujący", state.showProjectCreateControl ? "140" : "", operatorOptions());
-      return send(choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) + evidence +
+      return send('<section aria-label="Projekt operatora">' +
+        choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) + evidence +
         '<button onclick="this.nextElementSibling.hidden=false">Dodaj projekt operatora</button>' +
         '<form ' + (state.showProjectCreateControl ? "" : "hidden ") + 'data-write="project">' +
         (state.showProjectCreateControl ? ownerChoice.replace("<select ", "<select disabled ") : ownerChoice) +
-        field("name", "Nazwa projektu operatora") + '<button>Dodaj projekt</button></form>');
+        field("name", "Nazwa projektu operatora") + '<button>Dodaj projekt</button></form></section>');
     }
     if (url.pathname === admin + "/rounds/new") {
       return send('<form data-write="round">' + choice("operatorId", "Operator", "", operatorOptions()) +
