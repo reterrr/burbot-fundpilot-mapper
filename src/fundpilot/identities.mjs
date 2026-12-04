@@ -172,7 +172,7 @@ async function readProjectSelection(page, pointer, url) {
 }
 
 export async function readProjectOwnership(page, pointer, origin, { detailed = false } = {}) {
-  const observer = observeProjectData(page, pointer.id, origin, { detailed });
+  const observer = observeProjectData(page, pointer.id, origin);
   try {
     const url = await navigate(page, pointer.url, origin);
     const selection = await readProjectSelection(page, pointer, url);

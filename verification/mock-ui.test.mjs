@@ -424,10 +424,11 @@ test("conflicting saved server owners remain unresolved even with a proposed man
   app.state.projects.push(target);
   app.state.hideProjectOwner = true;
   app.state.projectOwnerSurface = "json flight";
-  app.state.flightProjectOwner = "8602";
+  app.state.projectReadDelay = 400;
+  app.state.jsonProjectOwner = "8602";
   const { report } = await app.inspect(target.id, 2);
   assert.equal(report.result, "PROJECT_OWNER_CONFLICT");
-  assert.deepEqual(report.operatorIds.slice().sort(), [targetOperator.id, app.state.flightProjectOwner].sort());
+  assert.deepEqual(report.operatorIds.slice().sort(), [targetOperator.id, app.state.jsonProjectOwner].sort());
   const reviewed = await app.run("reconcile", 2, true, undefined, { projectMap: [{
     sourceProjectKey: project.key, sourceOperatorKey: operator.key, targetProjectId: target.id,
     targetOperatorId: targetOperator.id, confirmed: true,

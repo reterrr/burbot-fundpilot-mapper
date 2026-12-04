@@ -160,7 +160,7 @@ function responseType(response, url, origin, projectId) {
 
 // Follow responses the project page actually requests. This performs no
 // endpoint probing and retains only sanitized observations from read methods.
-export function observeProjectData(page, projectId, origin, { detailed = false } = {}) {
+export function observeProjectData(page, projectId, origin) {
   const requests = new Set();
   const responses = [];
   let activity = Date.now();
@@ -207,14 +207,14 @@ export function observeProjectData(page, projectId, origin, { detailed = false }
   return {
     close,
     async finish() {
-      const quiet = detailed ? 750 : 250;
-      const end = Date.now() + (detailed ? 3000 : 1250);
+      const quiet = 750;
+      const end = Date.now() + 3000;
       while (Date.now() < end && (requests.size || Date.now() - activity < quiet)) await pause(50);
       close();
       const observed = [];
       const tasks = responses.map(async ({ task }) => observed.push(...await task));
       const timeout = new AbortController();
-      await Promise.race([Promise.all(tasks), pause(detailed ? 2000 : 750, undefined, { signal: timeout.signal })]);
+      await Promise.race([Promise.all(tasks), pause(2000, undefined, { signal: timeout.signal })]);
       timeout.abort();
       return {
         evidence: observed.filter(({ authoritative }) => authoritative),

@@ -305,7 +305,7 @@ globalThis.readDetails=()=>{
       if (!project) return send("Missing", 404);
       return res.writeHead(200, { "content-type": "application/json", "set-cookie": "fixture=unrelated-response-cookie" })
         .end(JSON.stringify({ data: {
-          id: project.id, operatorId: project.operatorId, notes: "private unrelated response text",
+          id: project.id, operatorId: state.jsonProjectOwner ?? project.operatorId, notes: "private unrelated response text",
         } }));
     }
     if (url.pathname === library) {
@@ -316,14 +316,15 @@ globalThis.readDetails=()=>{
       let serverData = "";
       if (selected && state.projectOwnerSurface?.includes("json")) {
         const path = "/api/funding/programs/" + selected.id + "?fixture-signed-query=unrelated-query-token";
-        serverData += '<script>void fetch(' + json(path) + ')</script>';
+        serverData += '<script>setTimeout(() => { void fetch(' + json(path) + ') }, ' +
+          Number(state.projectReadDelay ?? 0) + ')</script>';
       }
       if (state.tryProjectWriteDuringRead) {
         serverData += '<script>fetch("/api/project", {method:"POST", body:"{}"}).catch(() => {})</script>';
       }
       if (selected && state.projectOwnerSurface?.includes("flight")) {
         const model = state.inspectFormDefaults ? { createForm: { program: { id: selected.id, operatorId: selected.operatorId } } } :
-          { program: { id: selected.id, operatorId: state.flightProjectOwner ?? selected.operatorId } };
+          { program: { id: selected.id, operatorId: selected.operatorId } };
         const stream = "a:" + JSON.stringify(["$", "$L1", null, model]) + "\n";
         serverData += '<script>self.__next_f=self.__next_f||[]</script><script>self.__next_f.push(' +
           json([1, stream.slice(0, 29)]) + ')</script><script>self.__next_f.push(' + json([1, stream.slice(29)]) + ')</script>';
