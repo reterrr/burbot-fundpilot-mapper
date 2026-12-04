@@ -1,6 +1,6 @@
-import { comparableUrl, normalized, MigrationError } from "../migration/support.mjs";
+import { comparableUrl, diagnostic, normalized, MigrationError } from "../migration/support.mjs";
 import { valuesDiffer } from "../migration/mapping.mjs";
-import { PATH, button, catalogue, chooseAll, labeled, link, navigate, numericId, readControls,
+import { PATH, button, catalogue, chooseAll, labeled, link, navigate, numericId, projectTarget, readControls,
   selectOptions, settled, targetUrl, textControl, visible } from "./page.mjs";
 
 const DEFAULT_ORIGIN = "https://fundpilot.pl";
@@ -118,25 +118,32 @@ export async function findExistingOperator(page, operator, {
   });
 }
 
-function projectPointer(origin, id) {
-  return { id, url: new URL(PATH.library + "?programId=" + id, origin).href };
-}
-
 const projectSelector = (page) => page.getByRole("combobox", { name: "Projekt operatora", exact: true })
   .and(page.locator("select")).filter({ visible: true });
 
-async function libraryEntries(page, origin) {
-  await navigate(page, PATH.library, origin);
+export async function projectOptions(page) {
   const selector = projectSelector(page);
   await selector.waitFor();
   if (await selector.count() !== 1) {
     throw new MigrationError("INCOMPLETE_LOOKUP", "The FundPilot project catalogue could not be enumerated.");
   }
   const options = await selectOptions(selector);
-  if (!options.length || options.some(({ value }) => value && !numericId(value))) {
+  const entries = options.filter(({ value }) => numericId(value));
+  if (!options.length || options.some(({ value }) => value && !numericId(value)) ||
+      entries.some(({ label }) => !label) || new Set(entries.map(({ value }) => value)).size !== entries.length) {
     throw new MigrationError("INCOMPLETE_LOOKUP", "The FundPilot project catalogue has an unknown placeholder or incomplete state.");
   }
-  return options.filter(({ value }) => numericId(value));
+  return entries;
+}
+
+async function libraryEntries(page, origin) {
+  await navigate(page, PATH.library, origin);
+  return projectOptions(page);
+}
+
+function optionOwnership(option, kind) {
+  return [...new Set([numericId(option.operatorId), numericId(option.groupOperatorId)].filter(Boolean))]
+    .map((operatorId) => ({ kind, operatorId }));
 }
 
 async function readProjectOwnership(page, pointer, origin) {
@@ -144,63 +151,112 @@ async function readProjectOwnership(page, pointer, origin) {
   const selector = projectSelector(page);
   await selector.waitFor();
   if (url.pathname !== PATH.library || url.searchParams.get("programId") !== pointer.id ||
-      await selector.count() !== 1 || await selector.inputValue() !== pointer.id) return { confirmed: false, ids: [] };
+      await selector.count() !== 1 || await selector.inputValue() !== pointer.id) return { evidence: [] };
   const options = (await selectOptions(selector)).filter(({ value }) => value === pointer.id);
-  if (options.length !== 1) return { confirmed: false, ids: [] };
-  // The recorder also labels the editable *add project* control "Operator
-  // finansujący". Only a read-only owner or a link scoped to the selected
-  // project can corroborate an owner from the saved project option.
+  if (options.length !== 1) return { evidence: [] };
+  // The creation form's operator control can be disabled or preselected. Use
+  // saved option metadata and explicitly labelled owner links on the record.
   const area = page.getByRole("region", { name: "Projekt operatora", exact: true }).filter({ visible: true });
-  const owner = labeled(area, "Operator finansujący").filter({ visible: true });
-  const scopedLinks = area.locator('a[href*="/funding/operators/"]').filter({ visible: true });
-  const pointers = await Promise.all((await scopedLinks.all()).map(async (link) =>
-    targetUrl(await link.getAttribute("href"), page, operatorPattern)?.id));
-  const readOnlyOwner = await owner.count() === 1 && await owner.isDisabled()
-    ? numericId(await owner.inputValue().catch(() => null)) : null;
   const [option] = options;
-  return { confirmed: true, option, ids: [numericId(option.operatorId), readOnlyOwner, ...pointers].filter(Boolean) };
+  const evidence = optionOwnership(option, "SAVED_PROJECT_OPTION");
+  if (await area.count() === 1) {
+    const ownerLinks = link(area, /^(?:Potwierdzony operator|Operator finansujący)(?:$|\s*[:–-])/iu)
+      .filter({ visible: true });
+    for (const ownerLink of await ownerLinks.all()) {
+      if (await ownerLink.evaluate((element) => Boolean(element.closest("form")))) continue;
+      const owner = targetUrl(await ownerLink.getAttribute("href"), page, operatorPattern);
+      if (owner) evidence.push({ kind: "SAVED_PROJECT_OWNER_LINK", operatorId: owner.id, url: owner.url });
+    }
+  }
+  return { option, evidence };
+}
+
+function projectIssue(code, message, candidates) {
+  return { status: "AMBIGUOUS", candidates, problem: { code, message } };
 }
 
 export async function findExistingOperatorProject(page, project, operatorId, {
-  origin = originOf(page), mapped, operator, list = () => libraryEntries(page, origin),
+  origin = originOf(page), mapped, pending, writeEvidence = [], confirmation, manual,
+  list = () => libraryEntries(page, origin),
   read = (pointer) => readProjectOwnership(page, pointer, origin),
   otherMapped = () => false,
 } = {}) {
   return safeLookup(async () => {
     if (!numericId(operatorId)) return failed("PROJECT_OPERATOR_REQUIRED", "Resolve the FundPilot operator first.");
     const entries = await list();
-    const relevant = [];
-    const exact = [];
-    for (const option of entries) {
-      const id = option.value;
-      const sameName = normalized(option.label) === normalized(project.name);
-      const sameCode = project.code && option.code && normalized(project.code) === normalized(option.code);
-      const sameIdentity = sameName || sameCode || id === mapped?.id;
-      const catalogueOwner = numericId(option.operatorId);
-      if (!sameIdentity && catalogueOwner && catalogueOwner !== operatorId) continue;
-      const pointer = projectPointer(origin, id);
-      const detail = await read(pointer);
-      const scopes = new Set([numericId(option.operatorId), ...detail.ids].filter(Boolean));
-      if (operator?.nameUnique && normalized(detail.option?.operatorName) === normalized(operator.name)) scopes.add(operatorId);
-      const [scope] = detail.confirmed && detail.option.label === option.label && scopes.size === 1 ? scopes : [];
-      if (scope && scope !== operatorId && id !== mapped?.id) continue;
-      const target = { ...pointer, scope: scope ?? "", operatorId: scope, name: option.label };
-      if (!sameIdentity) {
-        if ((scope === operatorId || !scope && catalogueOwner === operatorId) &&
-            !mapped && !otherMapped(target) && (!project.code || !option.code)) {
-          relevant.push({ ...target, possibleRename: true });
-        }
-        continue;
+    const pinnedId = mapped?.id ?? manual?.targetProjectId;
+    const sameName = (option) => normalized(option.label) === normalized(project.name);
+    const sameCode = (option) => Boolean(project.code && option.code && normalized(project.code) === normalized(option.code));
+    const matches = entries.filter((option) => pinnedId ? option.value === pinnedId : sameName(option) || sameCode(option));
+    // Retain the rename safeguard when the catalogue has no source-identity match.
+    const options = matches.length || pinnedId ? matches : entries.filter((option) =>
+      (!project.code || !option.code) && (!numericId(option.operatorId) || option.operatorId === operatorId));
+    const candidates = [];
+    for (const option of options) {
+      const pointer = projectTarget(origin, option.value);
+      let detail;
+      try {
+        detail = await read(pointer);
+      } catch (error) {
+        detail = { evidence: [], problem: diagnostic(error, "Could not reopen the saved FundPilot project.") };
       }
-      relevant.push(target);
-      if (scope === operatorId && (sameName || sameCode || id === mapped?.id)
-          && (!project.code || !option.code || sameCode)) exact.push(target);
+      const evidence = [...optionOwnership(option, "CATALOGUE_OPTION"), ...detail.evidence,
+        ...writeEvidence.filter((item) => item.projectId === pointer.id && numericId(item.operatorId))];
+      const reopened = detail.option;
+      const codeConflict = Boolean(project.code && option.code && !sameCode(option));
+      const detailConflict = reopened && (normalized(reopened.label) !== normalized(option.label) ||
+        (reopened.code && option.code && normalized(reopened.code) !== normalized(option.code)) ||
+        (reopened.code && project.code && !sameCode(reopened)));
+      const knownIdentity = mapped?.id === pointer.id && !pending && !manual;
+      const identityMatches = Boolean((sameName(option) || sameCode(option) || knownIdentity) &&
+        !codeConflict && !detailConflict);
+      const reviewed = manual ?? confirmation;
+      if (identityMatches && reviewed?.targetProjectId === pointer.id && reviewed.targetOperatorId === operatorId) {
+        evidence.push({ kind: "MANUAL_CONFIRMATION", operatorId });
+      }
+      const ownerIds = [...new Set(evidence.map(({ operatorId }) => operatorId))];
+      const ownership = ownerIds.some((id) => id !== operatorId) ? "MISMATCH" :
+        ownerIds.length ? "CONFIRMED" : "UNKNOWN";
+      const claimed = otherMapped({ ...pointer, scope: operatorId });
+      if (!matches.length && (ownership !== "CONFIRMED" || claimed)) continue;
+      candidates.push({ ...pointer, name: option.label, exists: true, identityMatches, ownership, ownerIds, evidence,
+        ...(option.code && { code: option.code }), ...(reopened && { reopened: true }),
+        ...(detail.problem && { readProblem: detail.problem }),
+        ...(claimed && { claimed: true }) });
     }
-    if (exact.length === 1 && relevant.every((candidate) => candidate.id === exact[0].id || candidate.possibleRename)) {
-      return found(exact[0], normalized(exact[0].name) === normalized(project.name) ? [] : ["name"]);
+    if (pinnedId && !candidates.length) {
+      candidates.push({ ...projectTarget(origin, pinnedId), exists: null, identityMatches: false, ownership: "UNKNOWN" });
     }
-    return relevant.length ? ambiguous(relevant,
-      "Could not uniquely confirm the operator-specific project and its owning operator.") : missing();
+    if (writeEvidence.some(({ projectId }) => mapped?.id && projectId !== mapped.id)) {
+      return projectIssue("PROJECT_IDENTITY_UNCONFIRMED", "The write returned conflicting FundPilot project IDs.", candidates);
+    }
+    const matching = candidates.filter(({ identityMatches }) => identityMatches);
+    const exact = matching.filter(({ ownership, claimed }) => ownership === "CONFIRMED" && !claimed);
+    if (exact.length === 1 && matching.every((candidate) => candidate === exact[0] ||
+        candidate.ownership === "MISMATCH" && candidate.ownerIds.length === 1 && !pinnedId)) {
+      const { id, url, name } = exact[0];
+      return found({ id, url, name, scope: operatorId, operatorId },
+        normalized(name) === normalized(project.name) ? [] : ["name"],
+        { candidates, ...(manual && { projectConfirmedManually: true }) });
+    }
+    if (matching.some(({ claimed }) => claimed)) {
+      return projectIssue(manual ? "PROJECT_MAP_CONFLICT" : "TARGET_ALREADY_CLAIMED",
+        "The FundPilot project ID is already recorded for another Burbot identity.", candidates);
+    }
+    if (pinnedId && candidates.some(({ ownership }) => ownership === "MISMATCH") ||
+        !exact.length && matching.length && matching.every(({ ownership }) => ownership === "MISMATCH")) {
+      return projectIssue("PROJECT_OWNER_MISMATCH", "Saved ownership evidence conflicts with the expected operator.", candidates);
+    }
+    if (!exact.length && matching.some(({ ownership }) => ownership === "UNKNOWN")) {
+      return projectIssue("PROJECT_OWNER_UNCONFIRMED", "The project is in FundPilot. Verify its ownership before using it.", candidates);
+    }
+    if (candidates.length) {
+      return projectIssue("PROJECT_IDENTITY_UNCONFIRMED", "Identify the saved FundPilot project that matches this Burbot project.", candidates);
+    }
+    if (pending) {
+      return projectIssue("WRITE_OUTCOME_UNKNOWN", "The previous project submit has no confirmed match in the catalogue.", []);
+    }
+    return missing();
   });
 }
 

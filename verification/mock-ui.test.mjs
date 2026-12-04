@@ -4,12 +4,13 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { serveFundPilot } from "./fundpilot-fixture.mjs";
+import { loadRegistry } from "../src/migration/registry.mjs";
 import { sha256 } from "../src/migration/support.mjs";
 
 const exec = promisify(execFile);
@@ -66,34 +67,47 @@ async function fixture(t) {
   };
   await writeFile(join(directory, ".auth/fundpilot.json"), JSON.stringify(auth));
 
-  async function run(mode, expectedExit = 0, explicit = true, operatorMap) {
+  async function run(mode, expectedExit = 0, explicit = true, operatorMap, { projectMap, interruptProject } = {}) {
     let code = 0;
     let stderr;
     let stdout;
     const env = { ...process.env, FUNDPILOT_URL: baseUrl, MAPPER_BUILD_CONTEXT: cwd,
       BURBOT_MAPPER_URL: burbot.origin, BURBOT_MAPPER_TOKEN: token };
     const overridePath = join(directory, "imports/operator-map.json");
+    const projectMapPath = join(directory, "imports/project-map.json");
     if (operatorMap) await writeFile(overridePath, JSON.stringify(operatorMap));
+    if (projectMap) await writeFile(projectMapPath, JSON.stringify(projectMap));
+    const container = basename(directory);
+    const args = compose ? ["compose", "--project-directory", directory, "-f", join(cwd, "compose.yaml"),
+      "-p", "fundpilot-mapper-ci", "run", "--rm", "--name", container, "mapper", "--mode", mode,
+      ...(operatorMap ? ["--operator-map", "/input/operator-map.json"] : []),
+      ...(projectMap ? ["--project-map", "/input/project-map.json"] : []),
+      ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])] :
+      ["src/mapper.mjs", "--mode", mode, "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
+        "--data", join(directory, "migration-data"), "--out", join(directory, "migration-output"),
+        "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
+        ...(operatorMap ? ["--operator-map", overridePath] : []),
+        ...(projectMap ? ["--project-map", projectMapPath] : []),
+        ...(explicit ? ["--input", file] : [])];
     try {
-      if (compose) {
-        ({ stdout } = await exec("docker", ["compose", "--project-directory", directory, "-f", join(cwd, "compose.yaml"),
-          "-p", "fundpilot-mapper-ci", "run", "--rm", "mapper",
-          "--mode", mode,
-          ...(operatorMap ? ["--operator-map", "/input/operator-map.json"] : []),
-          ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])],
-        { cwd, signal: t.signal, timeout: 85_000, env }));
-      } else {
-        ({ stdout } = await exec(process.execPath, ["src/mapper.mjs", "--mode", mode,
-          "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
-          "--data", join(directory, "migration-data"), "--out", join(directory, "migration-output"),
-          "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
-          ...(operatorMap ? ["--operator-map", overridePath] : []),
-          ...(explicit ? ["--input", file] : [])], { cwd, signal: t.signal, timeout: 85_000, env }));
+      const running = exec(compose ? "docker" : process.execPath, args, { cwd, signal: t.signal, timeout: 85_000, env });
+      if (interruptProject) {
+        remote.state.afterProjectCreate = async () => {
+          if (compose) await exec("docker", ["kill", container], { cwd });
+          else running.child.kill("SIGKILL");
+        };
       }
+      ({ stdout } = await running);
     } catch (error) {
-      code = error.code;
+      code = error.code ?? error.signal;
       stderr = error.stderr ?? error.message;
       stdout = error.stdout;
+    } finally {
+      if (interruptProject) remote.state.afterProjectCreate = null;
+    }
+    if (interruptProject) {
+      assert.equal(code, compose ? 137 : "SIGKILL", stderr);
+      return;
     }
     const report = async (name) => {
       const path = join(directory, "migration-output", name + ".json");
@@ -107,7 +121,15 @@ async function fixture(t) {
       verification: await report("verification"), reconciliation: await report("reconciliation"), issues: await report("issues"),
       losses: await report("mapping-losses"), effective: await report("effective-recruitments") };
   }
-  return { ...remote, run, burbot, put: (data) => {
+  return { ...remote, run, burbot, async checkpoint(id, update) {
+    const registry = await loadRegistry(join(directory, "migration-data"), JSON.stringify([baseUrl, "workspace"]));
+    try {
+      const checkpoint = registry.get([id]);
+      return update ? registry.save([id], update(checkpoint)) : checkpoint;
+    } finally {
+      registry.close();
+    }
+  }, put: (data) => {
     const attachment = data.sources.find(({ key }) => key === "attachment");
     if (attachment) attachment.url = burbot.origin + "/files/" + fileId + "/application.pdf";
     return writeFile(file, JSON.stringify(data));
@@ -298,6 +320,214 @@ test("project 27 stays ambiguous until its selected record corroborates operator
   const confirmed = await app.run("plan");
   assert.equal(confirmed.reconciliation.find(({ entityType }) => entityType === "OPERATOR_PROJECT").target.id, "27");
   assert.equal(app.state.writes.length, 0);
+});
+
+const projectRow = (rows) => rows.find(({ entityType }) => entityType === "OPERATOR_PROJECT");
+const roundRow = (rows) => rows.find(({ entityType }) => entityType === "RECRUITMENT");
+const projectWrites = (app) => app.state.writes.filter(({ action }) => action === "project").length;
+const roundWrites = (app) => app.state.writes.filter(({ action }) => action === "round").length;
+
+async function recoveryFixture(t) {
+  const app = await fixture(t);
+  const batch = await input();
+  const [round, operator, project] = batch.objects;
+  delete round.financing;
+  delete round.geography;
+  delete round.files;
+  const targetOperator = { id: "8101", name: operator.data.name, website: operator.data.website,
+    email: operator.contacts[0].value, phone: operator.contacts[1].value };
+  app.state.operators.push(targetOperator);
+  await app.put(batch);
+  return { app, batch, round, operator, project, targetOperator };
+}
+
+test("verifies the project from an authoritative creation response when the catalogue exposes no owner", {
+  timeout: 100_000,
+}, async (t) => {
+  const { app, targetOperator } = await recoveryFixture(t);
+  app.state.hideProjectOwner = true;
+  const applied = await app.run("apply");
+  const created = projectRow(applied.execution);
+  const [project] = app.state.projects;
+  assert.equal(created.status, "CREATED");
+  assert.deepEqual([created.target.id, created.target.operatorId], [project.id, targetOperator.id]);
+  assert.equal(created.projectVerification.state, "CREATED_VERIFIED");
+  const saved = await app.checkpoint(created.id);
+  assert.equal(saved.pending, null);
+  assert.ok(saved.projectWrite.evidence.some(({ kind, projectId, operatorId }) =>
+    kind === "CREATE_RESPONSE" && projectId === project.id && operatorId === targetOperator.id));
+  assert.equal(app.state.rounds[0].values.programId, project.id);
+  assert.equal((await app.run("reconcile")).summary.projectReconciliation.projects.EXISTING_VERIFIED, 1);
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 1);
+});
+
+test("a successful ID-only response stays pending until a reviewed mapping and resumes an existing draft", {
+  timeout: 120_000,
+}, async (t) => {
+  const { app, batch, round, operator, project, targetOperator } = await recoveryFixture(t);
+  app.state.projectResponse = "location";
+  app.state.hideProjectOwner = true;
+  const applied = await app.run("apply", 2);
+  const unconfirmed = projectRow(applied.execution);
+  const [persisted] = app.state.projects;
+  const initialCheckpoint = await app.checkpoint(unconfirmed.id);
+  assert.equal(unconfirmed.problems[0].code, "PROJECT_OWNER_UNCONFIRMED");
+  assert.equal(unconfirmed.projectVerification.projectExists, true);
+  assert.equal(unconfirmed.projectVerification.ownershipConfirmed, false);
+  assert.equal(unconfirmed.target, undefined);
+  assert.equal(initialCheckpoint.status, "PENDING_VERIFICATION");
+  assert.equal(initialCheckpoint.target.id, persisted.id);
+  assert.equal(initialCheckpoint.projectWrite.targetOperatorId, targetOperator.id);
+  assert.equal(roundRow(applied.execution).recruitmentReadiness, "WAITING_FOR_PROJECT_VERIFICATION");
+  assert.equal(roundWrites(app), 0);
+
+  const writeCount = app.state.writes.length;
+  const readFrom = app.state.requests.length;
+  const pending = await app.run("reconcile", 2);
+  assert.match(pending.stdout, /Project exists  YES \| Ownership confirmed  NO/u);
+  assert.match(pending.stdout, new RegExp("programId=" + persisted.id, "u"));
+  assert.equal(pending.summary.projectReconciliation.pendingWrites.length, 1);
+  assert.deepEqual((await app.checkpoint(unconfirmed.id)).pending, initialCheckpoint.pending);
+  assert.ok(app.state.requests.slice(readFrom).every(([method]) => method === "GET"));
+  app.state.projectFailure = true;
+  const unavailable = projectRow((await app.run("reconcile", 2)).reconciliation);
+  assert.equal(unavailable.problems[0].code, "PROJECT_IDENTITY_UNCONFIRMED");
+  assert.equal(unavailable.projectVerification.targetProjectId, persisted.id);
+  assert.equal(unavailable.projectVerification.previousCandidates[0].id, persisted.id);
+  assert.deepEqual((await app.checkpoint(unconfirmed.id)).pending, initialCheckpoint.pending);
+  app.state.projectFailure = false;
+  const blocked = await app.run("resume", 2);
+  assert.equal(blocked.summary.writeBlocker.code, "PROJECT_RECONCILIATION_REQUIRED");
+  assert.equal(app.state.writes.length, writeCount);
+
+  // The pending project must still block writes when a later export omits it.
+  await app.put({ ...batch, objects: [operator] });
+  assert.equal((await app.run("resume", 2)).summary.writeBlocker.code, "PROJECT_RECONCILIATION_REQUIRED");
+  await app.put(batch);
+  const draft = { id: "8201", operatorId: targetOperator.id, name: round.data.external_number,
+    official: round.data.source_number, values: {}, files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } };
+  app.state.rounds.push(draft);
+  await app.checkpoint(roundRow(applied.execution).id, (entry) => ({ ...entry,
+    pending: { fingerprint: entry.latestFingerprint, startedAt: "2026-01-01T00:00:00.000Z" },
+  }));
+  const mapping = { sourceProjectKey: project.key, sourceOperatorKey: operator.key,
+    targetProjectId: persisted.id, targetOperatorId: targetOperator.id, confirmed: true };
+  const withMap = (row, exit) => app.run("reconcile", exit, true, undefined, { projectMap: [row] });
+  const namesake = { ...persisted, id: "8202" };
+  app.state.projects.push(namesake);
+  const conflict = await withMap({ ...mapping, targetProjectId: namesake.id }, 2);
+  assert.equal(projectRow(conflict.reconciliation).problems[0].code, "PROJECT_MAP_CONFLICT");
+  assert.equal((await app.checkpoint(unconfirmed.id)).target.id, persisted.id);
+  const confirmed = await withMap(mapping, 0);
+  assert.equal(projectRow(confirmed.reconciliation).target.id, persisted.id);
+  assert.equal(confirmed.summary.projectReconciliation.pendingWrites.length, 0);
+  assert.equal(roundRow(confirmed.reconciliation).recruitmentReadiness, "READY_AFTER_PARENT_RECOVERY");
+  assert.equal(app.state.writes.length, writeCount);
+  const resumed = await app.run("resume");
+  assert.equal(roundRow(resumed.execution).target.id, draft.id);
+  assert.equal(draft.values.programId, persisted.id);
+  assert.equal(app.state.rounds.length, 1);
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 0);
+  assert.equal((await app.checkpoint(unconfirmed.id)).projectConfirmation.targetProjectId, persisted.id);
+});
+
+test("recovers a catalogue-only project without counting an opaque response as creation proof", {
+  timeout: 100_000,
+}, async (t) => {
+  const { app } = await recoveryFixture(t);
+  app.state.projectResponse = "opaque";
+  const applied = await app.run("apply");
+  const saved = projectRow(applied.execution);
+  assert.equal(saved.status, "EXISTS");
+  assert.equal(saved.projectVerification.state, "EXISTING_VERIFIED");
+  assert.equal(saved.target.id, app.state.projects[0].id);
+  assert.equal(app.state.rounds[0].values.programId, saved.target.id);
+  assert.equal(projectWrites(app), 1);
+  await app.run("resume");
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 1);
+});
+
+test("recovers a committed project after the mapper is killed before receiving the response", {
+  timeout: 100_000,
+}, async (t) => {
+  const { app } = await recoveryFixture(t);
+  const planned = await app.run("plan");
+  const { id } = projectRow(planned.reconciliation);
+  await app.run("apply", 0, true, undefined, { interruptProject: true });
+  const interrupted = await app.checkpoint(id);
+  assert.equal(interrupted.status, "CREATE_ATTEMPTED");
+  assert.ok(interrupted.pending);
+  assert.equal(interrupted.target, undefined);
+  assert.equal(app.state.projects.length, 1);
+  assert.equal(roundWrites(app), 0);
+
+  // Keep the checkpoint in the old runner's on-disk shape for this restart.
+  await app.checkpoint(id, ({ projectWrite, projectVerification, ...entry }) => ({ ...entry,
+    status: "FAILED", error: { code: "WRITE_UNCONFIRMED", message: "Prior write could not be verified." },
+  }));
+  const recovered = await app.run("reconcile");
+  const record = projectRow(recovered.reconciliation);
+  assert.equal(record.status, "EXISTS");
+  assert.equal(record.target.id, app.state.projects[0].id);
+  assert.equal(record.projectVerification.recovered, true);
+  assert.equal(recovered.summary.projectReconciliation.pendingWrites.length, 0);
+  assert.equal(roundRow(recovered.reconciliation).recruitmentReadiness, "READY_AFTER_PARENT_RECOVERY");
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 0);
+  await app.run("resume");
+  assert.equal(app.state.rounds[0].values.programId, record.target.id);
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 1);
+});
+
+test("rejects foreign ownership, selects only the matching namesake and preserves the source scope block", {
+  timeout: 110_000,
+}, async (t) => {
+  const { app, batch, round, operator, project, targetOperator } = await recoveryFixture(t);
+  const otherOperator = { key: "another-fixture-operator", type: "operator",
+    data: { name: "Other owner", website: "https://other.example" } };
+  batch.objects.push(otherOperator);
+  const foreignId = "8301";
+  app.state.operators.push({ ...otherOperator.data, id: foreignId });
+  const wrong = { id: "8302", name: project.data.name, operatorId: foreignId };
+  app.state.projects.push(wrong);
+  await app.put(batch);
+  const mismatch = await app.run("resume");
+  assert.equal(projectRow(mismatch.execution).problems[0].code, "PROJECT_OWNER_MISMATCH");
+  assert.equal(roundRow(mismatch.execution).recruitmentReadiness, "BLOCKED_OWNERSHIP_MISMATCH");
+  assert.deepEqual(app.state.writes, []);
+  const rejected = await app.run("reconcile", 2, true, undefined, { projectMap: [{
+    sourceProjectKey: project.key, sourceOperatorKey: operator.key, targetProjectId: wrong.id,
+    targetOperatorId: targetOperator.id, confirmed: true,
+  }] });
+  assert.equal(projectRow(rejected.reconciliation).problems[0].code, "PROJECT_OWNER_MISMATCH");
+
+  const matching = { ...wrong, id: "8303", operatorId: targetOperator.id };
+  app.state.projects.push(matching);
+  const reconciled = await app.run("reconcile");
+  assert.equal(projectRow(reconciled.reconciliation).target.id, matching.id);
+  round.operators[0].operator.$ref = otherOperator.key;
+  await app.put(batch);
+  const blocked = await app.run("resume");
+  assert.equal(roundRow(blocked.execution).problems[0].code, "RECRUITMENT_PROJECT_SCOPE_MISMATCH");
+  assert.equal(roundRow(blocked.execution).recruitmentReadiness, "BLOCKED_OWNERSHIP_MISMATCH");
+  assert.deepEqual(app.state.writes, []);
+});
+
+test("reports a rejected project write separately from a lost outcome", { timeout: 100_000 }, async (t) => {
+  for (const [response, code] of [["rejected", "WRITE_REJECTED"], ["unknown", "WRITE_OUTCOME_UNKNOWN"]]) {
+    const { app } = await recoveryFixture(t);
+    app.state.projectResponse = response;
+    const failed = await app.run("apply", 2);
+    const row = projectRow(failed.execution);
+    assert.equal(row.problems[0].code, code);
+    assert.equal(row.projectVerification.projectExists, null);
+    assert.equal((await app.checkpoint(row.id)).status, "PENDING_VERIFICATION");
+    assert.equal(roundWrites(app), 0);
+  }
 });
 
 test("a missing required template blocks only its upload and template document", { timeout: 100_000 }, async (t) => {

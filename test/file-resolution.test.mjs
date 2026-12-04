@@ -176,6 +176,7 @@ test("large imports resolve only two concurrent streams and deduplicate by sourc
     get: () => null,
     save: (_aliases, row) => row,
     targetClaimed: () => false,
+    pendingProjects: () => [],
   };
   const reports = await migrate({ plan, registry, files: f.resolver(), mode: "plan", uploadLimit: 25 * MiB,
     remote: { lookup: async () => ({ status: "NOT_FOUND" }) } });

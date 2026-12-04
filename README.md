@@ -80,7 +80,7 @@ describes the request and response fields.
 
 ### Review links in terminal output
 
-After `plan`, `apply`, `verify` or `resume`, the CLI prints actionable
+After `plan`, `reconcile`, `apply`, `verify` or `resume`, the CLI prints actionable
 `AMBIGUOUS`, `FAILED`, `BLOCKED`, and `UPDATE_AVAILABLE` issues and
 links to the relevant FundPilot record or candidate. If no exact record URL is
 confirmed, the CLI labels the link as a **section** instead of pretending it
@@ -128,13 +128,16 @@ Playwright reads the file from a read-only mount.
 
 ### Apply, verify and resume
 
+For an interrupted production migration, complete [production project reconciliation](#production-project-reconciliation)
+before running a write mode.
+
 ```sh
-docker compose run --rm mapper --input /input/burbot-portable.json --mode apply --confirm-production
 docker compose run --rm mapper --input /input/burbot-portable.json --mode verify
-docker compose run --rm mapper --input /input/burbot-portable.json --mode resume --confirm-production
+# For a first apply after reviewing the plan
+docker compose run --rm mapper --input /input/burbot-portable.json --mode apply --confirm-production
 ```
 
-`plan` is the default. `plan` and `verify` perform read-only FundPilot discovery.
+`plan` is the default. `plan`, `reconcile` and `verify` perform read-only FundPilot discovery.
 `apply` and `resume` require `--confirm-production` on `fundpilot.pl`. The
 shipped smoke fixture and inputs marked `synthetic: true` or `fixture: true`
 are rejected on that domain even with confirmation. A namespace scopes the
@@ -150,11 +153,20 @@ manual review. For a prerequisite that still needs creation, `plan` reports
 `migration-data/fundpilot.sqlite` stores the source keys and fingerprints,
 observed target IDs and scopes, verified timestamps, and pending write
 checkpoints. Keep this directory between runs. A second runner using that
-directory stops while the first holds the database lock. After an interrupted
-run, use `resume` with the same input. It searches FundPilot again before
-continuing. A submit that may have succeeded but cannot be reconciled stays
-blocked for manual review. A changed input under an existing identity appears
-as `UPDATE_AVAILABLE`. The current workflow stops at saved drafts.
+directory stops while the first holds the database lock. A project submit
+gets a checkpoint before the click. When a project response exposes its
+library URL, the mapper records the ID before reopening the catalogue.
+It verifies ownership using a matching resource paired with its library URL
+in a successful response, explicit owner IDs on saved project options, or an
+owner link on the saved project. The catalogue name and ID establish existence. A reviewed mapping
+can confirm an association when FundPilot exposes no owner. The operator
+control in the creation form is excluded from verification.
+
+A submit whose identity or ownership remains uncertain stays pending in the
+registry. `apply` and `resume` search again before starting the write phase
+and stop there if any previous project write in the same namespace remains
+pending. A changed input under an existing identity appears as
+`UPDATE_AVAILABLE`. The workflow stops at saved drafts.
 
 On completion, the mapper prints counts and writes `summary.json`, `plan.json`,
 `conflicts.json`, `reconciliation.json`, `execution.json`,
@@ -208,17 +220,105 @@ available file only when the source explicitly links it as evidence. A
 missing original prevents writing its template requirement and the failed
 upload. Other requirements and recruitment details can continue.
 
-Example from a read-only review of the ownership case represented in the fixture
+### Production project reconciliation
+
+1. Stop other mapper runs and use the checkout with this fix. Keep the
+   original Portable export, authenticated storage state, FundPilot origin,
+   database mount and namespace. These commands use the default namespace
+   from the original production run. Back up the registry while the mapper
+   is stopped, then build and run read-only reconciliation.
+
+   ```sh
+   test -s migration-data/fundpilot.sqlite &&
+   mkdir -p migration-output &&
+   registry_backup="$(mktemp -d migration-output/registry-backup.XXXXXX)" &&
+   cp -a migration-data/. "$registry_backup/" &&
+   export FUNDPILOT_URL=https://fundpilot.pl &&
+   docker compose build &&
+   docker compose run --rm mapper \
+     --input /input/burbot-portable-2026-12-03T19-10-09-667Z.json \
+     --data /data --namespace workspace --mode reconcile \
+     --out /output/reconcile-production
+   ```
+
+   Reconciliation only reads FundPilot and updates the local registry and
+   reports. Review `migration-output/reconcile-production/issues.json` for
+   candidate links, the expected operator, observed ownership evidence and
+   any conflicts. `summary.json` lists all pending project attempts in
+   `projectReconciliation.pendingWrites`, including attempts omitted from
+   the input. Exit code 2 means at least one project write is still pending,
+   a supplied mapping could not be verified, or a lookup failed.
+2. Resolve each pending association. If FundPilot exposes no owner on the
+   project, independently verify the association with a FundPilot
+   administrator or a saved FundPilot record that identifies both IDs. Use
+   the verified IDs and exact Burbot keys in `imports/project-map.json`.
+   Set `confirmed` to `true` for each association you verified. Example
+   values below come from a fixture.
+
+   ```json
+   [
+     {
+       "sourceProjectKey": "grant-r16",
+       "sourceOperatorKey": "arleg-fixture",
+       "targetOperatorId": "8101",
+       "targetProjectId": "8201",
+       "confirmed": true
+     }
+   ]
+   ```
+
+   ```sh
+   docker compose run --rm mapper \
+     --input /input/burbot-portable-2026-12-03T19-10-09-667Z.json \
+     --data /data --namespace workspace --mode reconcile \
+     --project-map /input/project-map.json --out /output/reconcile-production
+   ```
+
+   The mapper checks the Burbot main operator, the independently resolved
+   FundPilot operator, and that the specified project is in the catalogue
+   with a corroborating name or code. A conflict with saved IDs, another
+   source's claim, or FundPilot ownership evidence blocks the association.
+   If the operator itself is ambiguous, resolve it with the same read-only
+   command and the reviewed `--operator-map` described above. If you cannot
+   verify a pending association, keep it pending and investigate using the
+   evidence and links in the report.
+3. Resume only after the read-only run succeeds,
+   `projectReconciliation.pendingWrites` is empty in `summary.json`, and
+   you have reviewed the remaining issues. The mapper reuses verified
+   projects and looks for recruitment drafts before creating any. A source
+   `RECRUITMENT_PROJECT_SCOPE_MISMATCH` still requires a source correction.
+
+   ```sh
+   docker compose run --rm mapper \
+     --input /input/burbot-portable-2026-12-03T19-10-09-667Z.json \
+     --data /data --namespace workspace --mode resume --confirm-production \
+     --out /output/resume-production
+   docker compose run --rm mapper \
+     --input /input/burbot-portable-2026-12-03T19-10-09-667Z.json \
+     --data /data --namespace workspace --mode verify \
+     --out /output/verify-production
+   ```
+
+Before and after for a fixture project with a legacy write checkpoint.
+The catalogue exposes the project's ID and name.
 
 ```text
-BURBOT → FUNDPILOT MIGRATION
+Before
+  FAILED OPERATOR_PROJECT grant-r16
+  WRITE_UNCONFIRMED
+  BLOCKED RECRUITMENT round-r16
 
-Input my-import.json | plan | 3 objects | 11 operations
-Files  Burbot SQLite 1 | Remote URLs 0 | Cache 0 | Firefox 0 | Local recovery 0 | Requiring review 0
+After read-only reconciliation
+  AMBIGUOUS OPERATOR_PROJECT grant-r16
+  PROJECT_OWNER_UNCONFIRMED
+  Expected operator  arleg-fixture | FundPilot 8101
+  Project exists  YES | Ownership confirmed  NO
+  Required action  Verify project ownership and record the confirmed association.
+  FundPilot record/candidate  https://fixture.example/dashboard/funding/library?programId=8201
 
-- AMBIGUOUS OPERATOR_PROJECT grant-r16
-  AMBIGUOUS: Could not uniquely confirm the operator-specific project and its owning operator.
-  FundPilot record/candidate  https://fundpilot.pl/dashboard/funding/library?programId=27
+After read-only reconciliation with the verified mapping
+  Project verification  Existing and verified 1 | Pending writes 0
+  Recruitment readiness  Ready after parent recovery 1
 ```
 
 ## Scope of target mappings

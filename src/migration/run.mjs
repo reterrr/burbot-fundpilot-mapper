@@ -1,8 +1,9 @@
 import { join } from "node:path";
 import { aliasesFor, mapOperation, scopedDuplicateKey } from "./mapping.mjs";
+import { pendingProjectReview, projectOperatorKey, projectReview, projectWasCreated } from "./project-recovery.mjs";
 import { diagnostic, fingerprint, MigrationError, webUrl, writePrivate } from "./support.mjs";
 
-const supported = new Set(["plan", "apply", "resume", "verify"]);
+const supported = new Set(["plan", "reconcile", "apply", "resume", "verify"]);
 const topLevel = new Set(["OPERATOR", "OPERATOR_PROJECT", "RECRUITMENT"]);
 const outcomes = new Set(["FOUND_EXACT", "NOT_FOUND", "AMBIGUOUS", "LOOKUP_FAILED"]);
 const now = () => new Date().toISOString();
@@ -59,8 +60,15 @@ function aliases(op, context) {
   return keys;
 }
 
-export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity, operatorMap = new Map(), baseUrl }) {
-  if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, apply, resume or verify.");
+export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity, operatorMap = new Map(),
+  projectMap = new Map(), baseUrl }) {
+  if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, resume or verify.");
+  const apply = mode === "apply" || mode === "resume";
+  const projectKeys = new Set(plan.operations.filter(({ entityType }) => entityType === "OPERATOR_PROJECT")
+    .map(({ sourceObjectId }) => sourceObjectId));
+  if (projectMap.size && (apply || [...projectMap.keys()].some((key) => !projectKeys.has(key)))) {
+    throw new MigrationError("INVALID_PROJECT_MAP", "Use a read-only mode and supply project keys from this migration plan.");
+  }
   const operationIndex = new Map(plan.operations.map((operation) => [operation.id, operation]));
   const recoveredKeys = new Set((plan.recoveredDependencies ?? []).map(({ key }) => key));
   const mappings = new Map(plan.operations.map((operation) => [operation.id, mapOperation(operation, operationIndex)]));
@@ -101,6 +109,8 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   }));
   async function process(operation, attempts, write) {
     const { id, entityType, payload: source } = operation;
+    const isProject = entityType === "OPERATOR_PROJECT";
+    const projectOverride = isProject ? projectMap.get(operation.sourceObjectId) : undefined;
     const identityOnly = entityType === "OPERATOR" ? source.sourceObjectIds.every((key) => recoveredKeys.has(key)) :
       entityType === "OPERATOR_PROJECT" && recoveredKeys.has(operation.sourceObjectId);
     const { fields, blocking, unsupported, skipped, optional, conversion } = mappings.get(id);
@@ -114,6 +124,8 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     let request;
     let operatorOverride;
     let confirmedOperatorOverride;
+    let confirmedProjectOverride;
+    let recruitmentReadiness;
     const runtimeLosses = [];
 
     function verifiedFile(target) {
@@ -121,7 +133,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     }
 
     const record = (status, properties = {}) => {
-      entry = registry.save(keys, {
+      const next = {
         ...entry,
         sourceKey: operation.sourceObjectId,
         importKey: source.importKey ?? source.originalSource?.importKey ?? operation.sourceObjectId,
@@ -130,13 +142,27 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         ...(source.sourceOrigins && { sourceOrigins: source.sourceOrigins.map(({ originalValues, ...origin }) => origin) }),
         ...(source.conditionOrigins && { conditionOrigins: source.conditionOrigins }),
         ...(confirmedOperatorOverride && { operatorOverride: confirmedOperatorOverride }),
+        ...(confirmedProjectOverride && { projectConfirmation: confirmedProjectOverride }),
         inputFingerprint: plan.source.fingerprint,
         latestFingerprint: input ?? entry?.latestFingerprint ?? null,
         status,
         ...(asset && { fileArtifact: { sha256: asset.sha256, identity: fileIdentity } }),
         error: null,
         ...properties,
-      });
+      };
+      if (isProject) {
+        if (entry?.pending && !next.projectWrite) {
+          next.projectWrite = {
+            sourceOperatorKey: projectOperatorKey(operation),
+            targetOperatorId: entry.target?.scope ?? context.operator?.id,
+            evidence: [],
+            ...(entry.error && { problem: entry.error }),
+          };
+        }
+        next.projectVerification = projectReview(operation, context.operator, next, actual);
+        if (next.pending && !["CREATE_ATTEMPTED", "TARGET_OBSERVED"].includes(status)) next.status = "PENDING_VERIFICATION";
+      }
+      entry = registry.save(keys, next);
     };
     const done = (status, { problems = [], target, differences, fileStatus = asset ? "READY" : undefined,
       verifiedParent = false } = {}) => {
@@ -151,11 +177,33 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         sourceUrl: source.url ?? source.sourceUrl ?? source.originalSource?.url ?? source.sourceOrigins?.[0]?.url,
         parentUrl: context.owner?.url,
         lookup: actual && { status: actual.status, candidates: actual.candidates },
+        ...(isProject && { projectVerification: entry?.projectVerification }),
+        ...(recruitmentReadiness && { recruitmentReadiness }),
         fieldDifferences: differences, problems, unsupported: losses, fileStatus,
         mappingCompleteness, conversion, targetFields: request?.payload ?? fields,
         ...(entityType === "PHYSICAL_FILE" && { file: { name: source.name, originalUrl: source.url,
           ...(asset && { sha256: asset.sha256, bytes: asset.bytes, via: asset.via, cached: Boolean(asset.cached) }) } }), wrote,
       };
+    };
+    const projectProblem = (problem, status = "AMBIGUOUS") => {
+      record(status, { error: problem });
+      return done(status, { problems: [problem] });
+    };
+    const unverifiedProject = () => {
+      const problem = actual.problem ?? (entry?.pending && !entry.target && actual.status === "NOT_FOUND" ?
+        issue("WRITE_OUTCOME_UNKNOWN", "The previous project submit has no confirmed match in the catalogue.") :
+        issue("PROJECT_IDENTITY_UNCONFIRMED", "The project has no verified FundPilot identity."));
+      if (problem.code === "WRITE_OUTCOME_UNKNOWN" && entry?.projectWrite?.problem?.code === "WRITE_REJECTED") {
+        return projectProblem(entry.projectWrite.problem);
+      }
+      if (actual.status === "LOOKUP_FAILED" && entry?.pending) {
+        return projectProblem({
+          ...issue(entry.target ? "PROJECT_IDENTITY_UNCONFIRMED" : "WRITE_OUTCOME_UNKNOWN",
+            "The previous project submit could not be reconciled in FundPilot."),
+          cause: problem,
+        }, "FAILED");
+      }
+      return projectProblem(problem, actual.status === "LOOKUP_FAILED" ? "FAILED" : "AMBIGUOUS");
     };
     const sizeBlock = () => {
       const problem = issue("TARGET_UPLOAD_SIZE_LIMIT", "The verified file exceeds the configured FundPilot upload limit of " + uploadLimit + " bytes.");
@@ -179,6 +227,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         }
       }
       const local = [...operation.blockingConflicts, ...blocking];
+      if (local.some(({ code }) => code === "RECRUITMENT_PROJECT_SCOPE_MISMATCH")) {
+        recruitmentReadiness = "BLOCKED_OWNERSHIP_MISMATCH";
+      }
       if (fileProblem) {
         record("BLOCKED", { error: fileProblem });
         return done("BLOCKED", { fileStatus: "UNAVAILABLE", problems: [fileProblem, ...local] });
@@ -200,8 +251,34 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         const problem = { ...issue(deferred ? "WAITING_FOR_PARENT" : "BLOCKED_DEPENDENCY",
           "A required target parent must be located or created first."),
           dependencies: missing.map(({ id }) => id) };
+        const projectParent = missing.find(({ operation }) => operation.entityType === "OPERATOR_PROJECT");
+        if (entityType === "RECRUITMENT" && projectParent) {
+          recruitmentReadiness = projectParent.projectVerification?.state === "OWNER_MISMATCH" ?
+            "BLOCKED_OWNERSHIP_MISMATCH" : "WAITING_FOR_PROJECT_VERIFICATION";
+        }
         record("BLOCKED", { error: problem });
         return done(status, { problems: [problem] });
+      }
+      if (isProject) {
+        const savedOperator = entry?.projectWrite?.targetOperatorId ?? entry?.target?.scope;
+        if (projectOverride && (projectOverride.sourceOperatorKey !== projectOperatorKey(operation) ||
+            projectOverride.targetOperatorId !== context.operator?.id ||
+            entry?.target?.id && projectOverride.targetProjectId !== entry.target.id ||
+            savedOperator && projectOverride.targetOperatorId !== savedOperator)) {
+          return projectProblem(issue("PROJECT_MAP_CONFLICT",
+            "The reviewed project mapping conflicts with the source main operator, resolved operator or saved checkpoint."));
+        }
+        if (savedOperator && savedOperator !== context.operator?.id) {
+          return projectProblem({ ...issue("PROJECT_OWNER_MISMATCH", "The saved project association uses a different operator."),
+            savedOperatorId: savedOperator });
+        }
+      }
+      if (entityType === "RECRUITMENT" && context.project?.operatorId !== undefined &&
+          context.project.operatorId !== context.operator?.id) {
+        recruitmentReadiness = "BLOCKED_OWNERSHIP_MISMATCH";
+        const problem = issue("RECRUITMENT_PROJECT_SCOPE_MISMATCH", "The verified FundPilot project belongs to a different operator.");
+        record("BLOCKED", { error: problem });
+        return done("BLOCKED", { problems: [problem] });
       }
       if (entityType === "GEOGRAPHY" && (!context.round?.operatorId ||
           context.operator && context.round.operatorId !== context.operator.id)) {
@@ -223,13 +300,18 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           ...(context.sourceFile && { sourceFile: context.sourceFile.id }),
         }),
       };
-      request = { operation, payload, context, asset, optional, runtimeLosses, operatorOverride,
+      request = { operation, payload, context, asset, optional, runtimeLosses, operatorOverride, projectOverride,
         verifiedFileIds: asset ? registry.verifiedFileIds?.(asset.sha256) ?? [] : [],
         otherProjectMapped: (target) => registry.targetClaimed(target, "OPERATOR_PROJECT", entry),
       };
-      const recover = () => remote.lookup(request, entry);
+      const recover = async () => {
+        const result = await remote.lookup(request, entry);
+        if (!outcomes.has(result?.status)) throw new MigrationError("INVALID_LOOKUP", "FundPilot returned an unknown discovery result.");
+        return result;
+      };
       actual = await recover();
-      if (!outcomes.has(actual?.status)) throw new MigrationError("INVALID_LOOKUP", "FundPilot returned an unknown discovery result.");
+      const recoveredParent = entityType === "RECRUITMENT" &&
+        context.parents.some(({ projectVerification }) => projectVerification?.recovered);
 
       async function mutate(lookup) {
         const isFoundation = topLevel.has(entityType);
@@ -246,26 +328,48 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           lookup, entry,
           before: () => {
             wrote = true;
-            record("NEW", { pending: { fingerprint: input, startedAt: now() } });
+            record(isProject ? "CREATE_ATTEMPTED" : "NEW", {
+              pending: entry?.pending ?? { fingerprint: input, startedAt: now() },
+              ...(isProject && { projectWrite: { targetOperatorId: context.operator.id,
+                sourceOperatorKey: projectOperatorKey(operation), evidence: [] } }),
+            });
           },
-          observed: (target) => record("NEW", { target, pending: entry.pending }),
+          observed: (target, evidence) => {
+            if (!isProject) {
+              record("NEW", { target });
+              return;
+            }
+            const conflict = entry.target?.id && entry.target.id !== target.id;
+            const observations = entry.projectWrite.evidence;
+            record("TARGET_OBSERVED", {
+              target: entry.target ?? target,
+              projectWrite: { ...entry.projectWrite, evidence: evidence ? [...observations, evidence] : observations },
+            });
+            if (conflict) throw new MigrationError("PROJECT_IDENTITY_UNCONFIRMED", "The write returned different FundPilot project IDs.");
+          },
         });
         actual = await recover();
+        if (isProject && actual.status !== "FOUND_EXACT") return unverifiedProject();
         if (actual.status !== "FOUND_EXACT" || actual.differences?.length ||
             registry.targetClaimed(actual.target, entityType, entry)) {
+          if (isProject) return projectProblem(issue("PROJECT_IDENTITY_UNCONFIRMED",
+            "The saved project could not be uniquely matched to this Burbot project."));
           throw new MigrationError("WRITE_UNCONFIRMED", "The draft write could not be verified after reopening FundPilot.");
         }
-        const target = { ...actual.target, owned: isFoundation || context.owner?.owned === true };
-        record("CREATED", { target, pending: null, baselineFingerprint: input, lastAppliedFingerprint: input,
+        const created = !isProject || projectWasCreated(entry, actual.target);
+        const status = created ? "CREATED" : "EXISTS";
+        const target = { ...actual.target, owned: created && (isFoundation || context.owner?.owned === true) };
+        record(status, { target, pending: null, baselineFingerprint: input, ...(created && { lastAppliedFingerprint: input }),
           lastVerifiedAt: now(), ...verifiedFile(target) });
-        return done("CREATED", { target, fileStatus: asset ? "UPLOADED_OR_REUSED" : undefined });
+        return done(status, { target, fileStatus: asset ? "UPLOADED_OR_REUSED" : undefined });
       }
 
       if (actual.status === "FOUND_EXACT") {
+        const createdProject = isProject && projectWasCreated(entry, actual.target);
         const target = { ...actual.target,
-          owned: entry?.target?.owned === true ||
+          owned: entry?.target?.owned === true || (isProject ? createdProject :
             Boolean(entry?.pending && (entry.target?.id === actual.target?.id || actual.recoveredByPending))
-            || (!topLevel.has(entityType) && context.owner?.owned === true),
+            || (!topLevel.has(entityType) && context.owner?.owned === true)),
         };
         if ((entry?.target?.id && (entry.target.id !== target.id || entry.target.scope !== target.scope)) ||
             registry.targetClaimed(target, entityType, entry)) {
@@ -274,29 +378,39 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           return done("AMBIGUOUS", { problems: [problem] });
         }
         if (actual.manualConfirmed) confirmedOperatorOverride = operatorOverride;
+        if (actual.projectConfirmedManually) {
+          const { sourceProjectKey, sourceOperatorKey, targetProjectId, targetOperatorId } = projectOverride;
+          confirmedProjectOverride = { sourceProjectKey, sourceOperatorKey, targetProjectId, targetOperatorId };
+        }
+        const recoveredProject = isProject && entry?.pending && { projectRecovered: true, pending: null };
         const differences = actual.differences ?? [];
         const changedInput = (!identityOnly && entry?.baselineFingerprint && entry.baselineFingerprint !== input)
           || (entry?.pending && entry.pending.fingerprint !== input);
+        if (recoveredParent && actual.canContinue && target.owned && !changedInput) {
+          recruitmentReadiness = "READY_AFTER_PARENT_RECOVERY";
+        }
         if (changedInput || differences.length) {
           // A new draft may need its project link completed after interruption.
           if (write && !changedInput && actual.canContinue && target.owned) return await mutate(actual);
           const problem = issue(changedInput ? "SOURCE_CHANGED" : "TARGET_DIFFERS",
             changedInput ? "Business data changed since this source identity was mapped." :
               "The current FundPilot values differ from the mapped source fields.", differences);
-          record("UPDATE_AVAILABLE", { target, lastVerifiedAt: now(), error: problem,
+          record("UPDATE_AVAILABLE", { target, ...recoveredProject, lastVerifiedAt: now(), error: problem,
             baselineFingerprint: entry?.baselineFingerprint ?? input });
           const verifiedParent = (topLevel.has(entityType) || entityType === "RECRUITMENT_CONDITIONS") &&
             !differences.includes("projectId") && !actual.canContinue;
           return done("UPDATE_AVAILABLE", { target, differences, problems: [problem], verifiedParent });
         }
         const pending = entry?.pending?.fingerprint === input;
-        const status = mode === "verify" ? "VERIFIED" : pending ? "CREATED" : entry?.target ? "UNCHANGED" : "EXISTS";
-        record(status, { target, lastVerifiedAt: now(), pending: null,
+        const status = mode === "verify" ? "VERIFIED" : recoveredProject ? (createdProject ? "CREATED" : "EXISTS") :
+          pending ? "CREATED" : entry?.target ? "UNCHANGED" : "EXISTS";
+        record(status, { target, ...recoveredProject, lastVerifiedAt: now(), pending: null,
           baselineFingerprint: identityOnly ? entry?.baselineFingerprint ?? input : input,
           ...(pending && target.owned && { lastAppliedFingerprint: input }), ...verifiedFile(target),
         });
         return done(status, { target, fileStatus: asset ? "CONFIRMED" : undefined });
       }
+      if (isProject && (actual.status !== "NOT_FOUND" || entry?.pending || entry?.target)) return unverifiedProject();
       if (actual.status === "AMBIGUOUS" || actual.status === "LOOKUP_FAILED") {
         const status = actual.status === "AMBIGUOUS" ? "AMBIGUOUS" : actual.unsupportedSurface ? "BLOCKED" : "FAILED";
         const problem = actual.problem ?? issue(actual.status, "A unique FundPilot identity could not be confirmed.");
@@ -322,6 +436,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         record("FAILED", { error: problem });
         return done("FAILED", { problems: [problem] });
       }
+      if (recoveredParent) recruitmentReadiness = "READY_AFTER_PARENT_RECOVERY";
       if (write) return await mutate(actual);
       if (!topLevel.has(entityType) && context.owner?.owned !== true) {
         const problem = issue("EXISTING_RECORD_REVIEW",
@@ -332,8 +447,15 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       record("NEW");
       return done("NEW", { fileStatus: asset ? "READY" : undefined });
     } catch (error) {
-      const problem = diagnostic(error);
-      if (entry || problem.code !== "REGISTRY_AMBIGUOUS") record("FAILED", { error: problem });
+      let problem = diagnostic(error);
+      if (isProject && wrote && problem.code === "OPERATION_FAILED") {
+        problem = issue("WRITE_OUTCOME_UNKNOWN", "The project submit stopped before its outcome could be verified.");
+      }
+      if (isProject && ["FORM_INVALID", "SAVE_UNAVAILABLE"].includes(problem.code)) {
+        problem = { ...issue("WRITE_REJECTED", problem.message), cause: problem };
+      }
+      if (entry || problem.code !== "REGISTRY_AMBIGUOUS") record("FAILED", { error: problem,
+        ...(isProject && entry?.projectWrite && wrote && { projectWrite: { ...entry.projectWrite, problem } }) });
       return done(problem.code === "REGISTRY_AMBIGUOUS" ? "AMBIGUOUS" : "FAILED", {
         problems: [problem], fileStatus: asset && wrote ? "UNCONFIRMED" : undefined,
       });
@@ -341,8 +463,10 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   }
 
   for (const operation of plan.operations) preflight.set(operation.id, await process(operation, preflight, false));
-  const apply = mode === "apply" || mode === "resume";
-  if (apply) {
+  const pendingProjects = registry.pendingProjects();
+  const writeBlocker = apply && pendingProjects.length ? issue("PROJECT_RECONCILIATION_REQUIRED",
+    "Reconcile pending project writes before continuing the migration.") : undefined;
+  if (apply && !writeBlocker) {
     remote.beginWrites?.();
     for (const operation of plan.operations) {
       const review = preflight.get(operation.id);
@@ -360,7 +484,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       }
     }
   }
-  const results = [...(apply ? execution : preflight).values()];
+  const results = [...(execution.size ? execution : preflight).values()];
   const counts = Object.fromEntries(["NEW", "EXISTS", "CREATED", "UNCHANGED", "UPDATE_AVAILABLE",
     "AMBIGUOUS", "BLOCKED", "WAITING", "FAILED", "VERIFIED", "SKIPPED"].map((status) =>
     [status, results.filter((result) => result.status === status).length]));
@@ -369,6 +493,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   const retainedServices = (plan.serviceCategories ?? []).filter(({ key }) => !usedServices.has(key));
   const fileCounts = { BURBOT_SQLITE: 0, REMOTE_URL: 0, FIREFOX: 0, CACHE: 0, LOCAL_RECOVERY: 0 };
   const mappingCounts = { FULL: 0, PARTIAL: 0, BLOCKED: 0 };
+  const projectReconciliation = {
+    projects: {}, recruitments: {}, pendingWrites: registry.pendingProjects().map(pendingProjectReview),
+  };
   const reviewCounts = { identity: 0, financing: 0, geography: 0, documents: 0 };
   const reviewDetails = { ambiguousOperators: 0, ambiguousProjects: 0, representativeRates: 0,
     confirmedTerytAreas: 0, unsupportedGeographyScopes: 0 };
@@ -376,6 +503,14 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   const fileIssues = [];
   for (const result of results) {
     mappingCounts[result.mappingCompleteness]++;
+    if (result.projectVerification) {
+      const { state } = result.projectVerification;
+      projectReconciliation.projects[state] = (projectReconciliation.projects[state] ?? 0) + 1;
+    }
+    if (result.recruitmentReadiness) {
+      const state = result.recruitmentReadiness;
+      projectReconciliation.recruitments[state] = (projectReconciliation.recruitments[state] ?? 0) + 1;
+    }
     if (result.status === "AMBIGUOUS") {
       if (result.entityType === "OPERATOR") reviewDetails.ambiguousOperators++;
       if (result.entityType === "OPERATOR_PROJECT") reviewDetails.ambiguousProjects++;
@@ -401,7 +536,8 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     totalBurbotEntities: plan.provenance?.objects.length ?? null,
     counts, existingFound: results.filter((r) => r.target && r.status !== "CREATED").length,
     verified: results.filter((r) => ["VERIFIED", "CREATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,
-    entities, fileCounts, mappingCounts, reviewCounts, reviewDetails, fileFailures: fileIssues.length,
+    entities, fileCounts, mappingCounts, reviewCounts, reviewDetails, projectReconciliation, writeBlocker,
+    fileFailures: fileIssues.length,
     missingReferences: plan.missingReferences.length,
     unsupportedFields: (plan.retainedFields?.length ?? 0) + retainedServices.length
       + results.reduce((sum, r) => sum + r.unsupported.length, 0),
@@ -442,6 +578,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     "verification.json": results.map((r) => ({
       id: r.id, status: r.status, mappingCompleteness: r.mappingCompleteness, target: r.target, differences: r.fieldDifferences ?? [],
       problems: r.problems, unsupported: r.unsupported, file: r.file,
+      projectVerification: r.projectVerification, recruitmentReadiness: r.recruitmentReadiness,
     })),
     "issues.json": { version: 1, source: plan.source, unavailableFiles: fileIssues,
       sourceIssues: [...plan.blockingIssues, ...(plan.sourceWarnings ?? [])],

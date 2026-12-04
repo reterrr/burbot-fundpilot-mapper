@@ -9,10 +9,11 @@ import { migrate, writeReports } from "./migration/run.mjs";
 import { Files, MiB } from "./migration/files.mjs";
 import { FirefoxFiles } from "./migration/firefox-files.mjs";
 import { loadRegistry } from "./migration/registry.mjs";
+import { readProjectMap } from "./migration/project-recovery.mjs";
 import { formatMigrationReview } from "./migration/review-links.mjs";
 import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
 
-const usage = `Usage: npm start -- [--input PATH] [--mode plan|apply|verify|resume]
+const usage = `Usage: npm start -- [--input PATH] [--mode plan|reconcile|apply|verify|resume]
 
 The default mode is plan. A single supported export in the input directory is selected automatically.
 
@@ -26,6 +27,7 @@ The default mode is plan. A single supported export in the input directory is se
   --base-url URL       Default FUNDPILOT_URL or https://fundpilot.pl
   --namespace NAME     Identity namespace, default workspace
   --operator-map PATH  JSON object of Portable operator keys to confirmed FundPilot ID strings
+  --project-map PATH   JSON array of explicitly confirmed project and main-operator associations (read-only modes)
   --confirm-production  Explicit authorization for apply/resume on fundpilot.pl
 `;
 
@@ -83,6 +85,7 @@ async function main() {
       "base-url": { type: "string", default: process.env.FUNDPILOT_URL || "https://fundpilot.pl" },
       namespace: { type: "string", default: "workspace" },
       "operator-map": { type: "string" },
+      "project-map": { type: "string" },
       "confirm-production": { type: "boolean" },
     } }));
   } catch {
@@ -92,8 +95,12 @@ async function main() {
     console.log(usage);
     return;
   }
-  if (!["plan", "apply", "resume", "verify"].includes(options.mode)) {
-    throw new MigrationError("INVALID_MODE", "Choose plan, apply, verify or resume.");
+  if (!["plan", "reconcile", "apply", "resume", "verify"].includes(options.mode)) {
+    throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, verify or resume.");
+  }
+  const readOnly = ["plan", "reconcile", "verify"].includes(options.mode);
+  if (!readOnly && options["project-map"] !== undefined) {
+    throw new MigrationError("INVALID_PROJECT_MAP", "Confirm project mappings in a read-only run before resuming.");
   }
   if (!/^[\w.-]{1,100}$/u.test(options.namespace)) {
     throw new MigrationError("INVALID_NAMESPACE", "Choose a short namespace using letters, numbers, dots, underscores or dashes.");
@@ -103,13 +110,13 @@ async function main() {
   if (dirname(await realpath(input.path)) === await realpath(output).catch(() => output)) {
     throw new MigrationError("OUTPUT_OVERLAP", "Choose an output directory separate from the input export.");
   }
-  const readOnly = ["plan", "verify"].includes(options.mode);
   const target = webUrl(options["base-url"]);
   if (!target || target.pathname !== "/" || target.search || target.hash) {
     throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
   }
   const production = authorizeWrite(input.document, input.path, target, readOnly, options["confirm-production"]);
   const operatorMap = await readOperatorMap(options["operator-map"]);
+  const projectMap = await readProjectMap(options["project-map"]);
   const uploadLimit = configuredInt("FUNDPILOT_UPLOAD_MAX_MIB", 25, 1, production ? 25 : 100) * MiB;
   const burbot = new BurbotApi({ url: options["file-origin"] || process.env.BURBOT_MAPPER_URL || undefined,
     token: process.env.BURBOT_MAPPER_TOKEN });
@@ -130,7 +137,7 @@ async function main() {
     try { browser = await connectFundPilot({ baseUrl: target.origin, authPath: options.auth, readOnly }); }
     catch (error) { connectionProblem = diagnostic(error, "The FundPilot connection could not be opened."); }
     const remote = browser?.remote ?? { lookup: async () => ({ status: "LOOKUP_FAILED", problem: connectionProblem }) };
-    reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit, operatorMap, baseUrl: target.origin });
+    reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit, operatorMap, projectMap, baseUrl: target.origin });
     if (connectionProblem) reports["summary.json"].error = connectionProblem;
     await writeReports(output, reports);
   } catch (error) {
@@ -148,7 +155,7 @@ async function main() {
     try { await Promise.all([browser?.close(), firefox.close()]); } finally { registry?.close(); }
   }
   const { counts, verified, operations, totalBurbotEntities, fileFailures, fileCounts, entities,
-    mappingCounts, reviewCounts, reviewDetails } = reports["summary.json"];
+    mappingCounts, reviewCounts, reviewDetails, projectReconciliation, writeBlocker } = reports["summary.json"];
   const printableInput = basename(input.path).replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
   console.log("BURBOT → FUNDPILOT MIGRATION\n");
   console.log(`Input ${printableInput} | ${options.mode} | ${totalBurbotEntities} objects | ${operations} operations`);
@@ -164,6 +171,15 @@ async function main() {
     console.log(`${label}  Existing ${(group.EXISTS ?? 0) + (group.UNCHANGED ?? 0) + (group.VERIFIED ?? 0)}` +
       ` | New ${group.NEW ?? 0} | Created ${group.CREATED ?? 0} | Ambiguous ${group.AMBIGUOUS ?? 0}`);
   }
+  const { projects, recruitments, pendingWrites } = projectReconciliation;
+  console.log(`Project verification  Existing and verified ${projects.EXISTING_VERIFIED ?? 0}` +
+    ` | Created and verified ${projects.CREATED_VERIFIED ?? 0} | Ownership unconfirmed ${projects.EXISTING_OWNER_UNCONFIRMED ?? 0}` +
+    ` | Previous write outcome unknown ${projects.WRITE_OUTCOME_UNKNOWN ?? 0} | Conflicting ownership ${projects.OWNER_MISMATCH ?? 0}` +
+    ` | Missing ${projects.MISSING ?? 0} | Pending writes ${pendingWrites.length}`);
+  console.log(`Recruitment readiness  Ready after parent recovery ${recruitments.READY_AFTER_PARENT_RECOVERY ?? 0}` +
+    ` | Waiting for project verification ${recruitments.WAITING_FOR_PROJECT_VERIFICATION ?? 0}` +
+    ` | Blocked by ownership mismatch ${recruitments.BLOCKED_OWNERSHIP_MISMATCH ?? 0}`);
+  if (writeBlocker) console.log(writeBlocker.code + " " + writeBlocker.message);
   console.log(`Files  Burbot SQLite ${fileCounts.BURBOT_SQLITE} | Remote URLs ${fileCounts.REMOTE_URL} | Cache ${fileCounts.CACHE}` +
     ` | Firefox ${fileCounts.FIREFOX} | Local recovery ${fileCounts.LOCAL_RECOVERY} | Requiring review ${fileFailures}`);
   if (connectionProblem) console.log(`${connectionProblem.code} ${connectionProblem.message}`);
@@ -172,8 +188,12 @@ async function main() {
   else console.log("No actionable issues or unmapped fields.");
   console.log("Complete issue list  " + resolve(output, "issues.json"));
   console.log("Mapping losses and inherited values  mapping-losses.json | effective-recruitments.json");
+  const mapUnresolved = projectMap.size && [...projectMap].some(([key, { targetProjectId }]) =>
+    !reports["reconciliation.json"].some((row) => row.sourceObjectId === key && row.projectVerification?.ownershipConfirmed &&
+      row.target?.id === targetProjectId));
   if (connectionProblem) process.exitCode = 1;
-  else if (counts.FAILED || (options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE))) {
+  else if (writeBlocker || mapUnresolved || counts.FAILED || (options.mode !== "plan" && pendingWrites.length) ||
+      options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE)) {
     process.exitCode = 2;
   }
 }
