@@ -316,24 +316,32 @@ function roundPointer(page, href) {
   return targetUrl(href, page, roundPattern);
 }
 
-async function listRecruitments(page, origin) {
+async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
   const pattern = /^Zmień warunki i źródła$/u;
+  onStep("NAVIGATE_FUNDING");
   await navigate(page, PATH.funding, origin);
+  onStep("WAIT_SEARCHBOX");
   await page.getByRole("searchbox", { name: "Szukaj naboru", exact: true }).waitFor();
+  onStep("RESET_STATUS_FILTER");
   await chooseAll(page, "Status");
+  onStep("RESET_OPERATOR_FILTER");
   await chooseAll(page, "Operator");
+  onStep("ENUMERATE_ROWS");
   return catalogue(page, {
     items: () => button(page, openRound),
     empty: page.getByText(/^(?:Brak naborów|Nie znaleziono naborów)[.!]?$/iu),
     collect: async (row) => {
+      onStep("READ_ROW");
       const operatorId = numericId(await row.getAttribute("data-operator-id"));
       const id = numericId(await row.getAttribute("data-round-id"));
       const name = (await row.getAttribute("aria-label") ?? await row.innerText()).replace(openRound, "").trim();
       if (id) return { id, operatorId, name, url: new URL(PATH.conditions(id), origin).href };
+      onStep("EXPAND_ROW");
       await row.click();
       const panelId = await row.getAttribute("aria-controls");
       const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
       const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
+      onStep("WAIT_EDITOR");
       await edit.first().waitFor();
       if (await edit.count() !== 1) {
         throw new MigrationError("INCOMPLETE_LOOKUP", "More than one editor is visible for the selected recruitment.");
@@ -343,9 +351,11 @@ async function listRecruitments(page, origin) {
       let pointer = roundPointer(page, href);
       if (!pointer) {
         const previousUrl = page.url();
+        onStep("OPEN_EDITOR");
         await edit.click();
         await page.waitForURL((url) => roundPattern.test(url.pathname));
         pointer = roundPointer(page, page.url());
+        onStep("RESTORE_LIST");
         await navigate(page, previousUrl, origin);
         await page.getByRole("searchbox", { name: "Szukaj naboru" }).waitFor();
         if (await visible(button(page, "Otwórz nabór " + name)) !== 1) {
