@@ -336,11 +336,48 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
       const id = numericId(await row.getAttribute("data-round-id"));
       const name = (await row.getAttribute("aria-label") ?? await row.innerText()).replace(openRound, "").trim();
       if (id) return { id, operatorId, name, url: new URL(PATH.conditions(id), origin).href };
+      // Read the control ID before the click: opening a round can re-render the
+      // listing into a modal, invalidating the original row locator.
+      const panelId = await row.getAttribute("aria-controls");
       onStep("EXPAND_ROW");
       await row.click();
-      const panelId = await row.getAttribute("aria-controls");
       const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
       const edit = link(panel, pattern).or(button(panel, pattern)).filter({ visible: true });
+      const firstVersion = button(page, "Utwórz pierwszą wersję").filter({ visible: true });
+      onStep("WAIT_ROUND_ACTION");
+      await firstVersion.or(edit).first().waitFor({ state: "visible" });
+      if (await firstVersion.count()) {
+        // Next.js can render the modal before its roundId query is committed.
+        // Wait for that URL and never infer identity from the modal title.
+        await page.waitForURL((url) => url.origin === origin && url.pathname === PATH.funding &&
+          Boolean(numericId(url.searchParams.get("roundId"))));
+        const modalRoundId = numericId(new URL(page.url()).searchParams.get("roundId"));
+        // This is the recorded unversioned-round workflow: the modal opens an
+        // editor; a version is assigned only on SAVE. Never submit that form
+        // during identity discovery. The read-only request guard still blocks POST.
+        if (await firstVersion.count() !== 1 || !modalRoundId) {
+          throw new MigrationError("INCOMPLETE_LOOKUP",
+            "The first-version modal did not identify one saved FundPilot recruitment.");
+        }
+        onStep("OPEN_FIRST_VERSION");
+        await firstVersion.click();
+        onStep("WAIT_FIRST_VERSION_EDITOR");
+        await page.waitForURL((url) => roundPattern.test(url.pathname));
+        const pointer = roundPointer(page, page.url());
+        if (!pointer || pointer.id !== modalRoundId) {
+          throw new MigrationError("INCOMPLETE_LOOKUP",
+            "The first-version editor does not match the selected recruitment.");
+        }
+        onStep("RESTORE_LIST");
+        await navigate(page, PATH.funding, origin);
+        await page.getByRole("searchbox", { name: "Szukaj naboru", exact: true }).waitFor();
+        if (await visible(button(page, "Otwórz nabór " + name)) !== 1) {
+          throw new MigrationError("INCOMPLETE_LOOKUP",
+            "The selected recruitment list page could not be restored.");
+        }
+        return { ...pointer, name, operatorId };
+      }
+      // Older records use the expanded panel and 'Zmień warunki i źródła'.
       onStep("WAIT_EDITOR");
       await edit.first().waitFor();
       if (await edit.count() !== 1) {
