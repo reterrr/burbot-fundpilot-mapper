@@ -449,8 +449,18 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
             "The opened editor does not match the selected recruitment.");
         }
         onStep("RESTORE_LIST", { rowPosition });
-        await navigate(page, previousUrl, origin);
-        await page.getByRole("searchbox", { name: "Szukaj naboru" }).waitFor();
+        // 'previousUrl' may be /dashboard/admin/funding?roundId=286. Navigating
+        // there reopens the round modal and hides/blocks the underlying list.
+        // Preserve pagination/filter query parameters but remove modal state.
+        const listUrl = new URL(previousUrl);
+        if (listUrl.origin !== origin || listUrl.pathname !== PATH.funding) {
+          throw new MigrationError("INCOMPLETE_LOOKUP",
+            "The recruitment editor did not originate from the FundPilot list.");
+        }
+        listUrl.searchParams.delete("roundId");
+        await navigate(page, listUrl.href, origin);
+        await page.getByRole("searchbox", { name: "Szukaj naboru", exact: true })
+          .waitFor({ state: "visible" });
         if (await visible(button(page, "Otwórz nabór " + name)) !== 1) {
           throw new MigrationError("INCOMPLETE_LOOKUP", "The selected recruitment list page could not be restored.");
         }

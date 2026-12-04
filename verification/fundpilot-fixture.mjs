@@ -303,8 +303,12 @@ globalThis.readDetails=()=>{
         const extraAction = selected && hasDuplicate ?
           '<button type="button" onclick="location.href=\'' + work("999") +
           '\'">' + selectedActionName + '</button>' : "";
-        return send(field("round-search", "Szukaj naboru", "", "search") +
-          (list || "<p>Brak naborów</p>") + extraAction + modal);
+        // A selected modal makes the catalogue inaccessible until roundId
+        // is removed. This catches accidental restoration to the modal URL.
+        const catalogue = '<div' + (selected ? ' aria-hidden="true"' : "") + '>' +
+          field("round-search", "Szukaj naboru", "", "search") +
+          (list || "<p>Brak naborów</p>") + '</div>';
+        return send(catalogue + extraAction + modal);
       }
       return send(field("round-search", "Szukaj naboru", "", "search") + (state.rounds.length ?
         state.rounds.map((r) => state.expandRound ?
