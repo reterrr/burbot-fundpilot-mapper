@@ -5,6 +5,7 @@ export const PATH = {
   funding: "/dashboard/admin/funding",
   operators: "/dashboard/admin/funding?view=institutions",
   newOperator: "/dashboard/admin/funding/operators/new",
+  editOperator: (id) => "/dashboard/admin/funding/operators/" + id + "/edit",
   newRound: "/dashboard/admin/funding/rounds/new",
   library: "/dashboard/funding/library",
   conditions: (id) => "/dashboard/admin/funding/rounds/" + id + "/conditions",
@@ -40,6 +41,12 @@ export async function visible(locator) {
   return locator.filter({ visible: true }).count();
 }
 
+export async function availableDraftSave(page) {
+  const closed = page.locator('[data-workflow-status="published"], [data-workflow-status="completed"]');
+  const save = button(page, "Zapisz szkic").filter({ visible: true });
+  return !await visible(closed) && await save.count() === 1 && !await save.isDisabled();
+}
+
 export async function settled(page) {
   await page.waitForLoadState("domcontentloaded");
   await page.locator('[aria-busy="true"]').filter({ visible: true }).first()
@@ -65,6 +72,9 @@ export async function navigate(page, path, origin) {
   if ([401, 403].includes(response?.status()) ||
       !target.pathname.startsWith("/dashboard/") || await visible(login)) {
     throw new MigrationError("AUTH_EXPIRED", "FundPilot denied dashboard access. Renew .auth/fundpilot.json with the documented login command.");
+  }
+  if (response?.status() === 404 && target.origin === origin && target.pathname === url.pathname) {
+    throw new MigrationError("TARGET_NOT_FOUND", "The requested FundPilot record was not found.");
   }
   if (target.origin !== origin || (response && !response.ok())) {
     throw new MigrationError("TARGET_NAVIGATION_FAILED", "Could not load the expected FundPilot page.");

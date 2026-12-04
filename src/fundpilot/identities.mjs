@@ -1,7 +1,7 @@
 import { comparableUrl, diagnostic, normalized, MigrationError } from "../migration/support.mjs";
 import { valuesDiffer } from "../migration/mapping.mjs";
 import { observeProjectData } from "./project-owner-data.mjs";
-import { PATH, button, catalogue, chooseAll, labeled, link, navigate, numericId, projectTarget, readControls,
+import { PATH, availableDraftSave, button, catalogue, chooseAll, labeled, link, navigate, numericId, projectTarget, readControls,
   selectOptions, settled, targetUrl, textControl, visible } from "./page.mjs";
 
 const DEFAULT_ORIGIN = "https://fundpilot.pl";
@@ -56,28 +56,34 @@ async function listOperators(page, origin) {
     empty: page.getByText(/^(?:Brak operatorów|Nie znaleziono operatorów)[.!]?$/iu),
     collect: async (row) => {
       const edit = link(row, editOperator);
+      const name = await row.getByRole("cell").first().innerText();
       const pointer = targetUrl(await edit.count() ? await edit.first().getAttribute("href") : null,
         page, operatorPattern);
-      if (pointer) return pointer;
-      const name = await row.getByRole("cell").first().innerText();
+      if (pointer) return { ...pointer, name };
       if (!name.trim()) throw new MigrationError("INCOMPLETE_LOOKUP", "An operator row has no name to open.");
       await row.getByRole("cell", { name, exact: true }).first().click();
       const editLink = link(page, "Edytuj operatora " + name.trim()).filter({ visible: true });
-      return targetUrl(await editLink.getAttribute("href"), page, operatorPattern);
+      const selected = targetUrl(await editLink.getAttribute("href"), page, operatorPattern);
+      return selected && { ...selected, name };
     },
   });
 }
 
 async function readOperator(page, pointer, origin) {
-  await navigate(page, pointer.url, origin);
+  const url = await navigate(page, pointer.url, origin);
+  if (url.pathname.match(operatorPattern)?.[1] !== pointer.id) {
+    throw new MigrationError("OPERATOR_IDENTITY_UNCONFIRMED", "The editor did not open the requested FundPilot operator.");
+  }
   await operatorControls.name(page).waitFor();
   const record = await readControls(page, operatorControls);
   if (!record.name) throw new MigrationError("INCOMPLETE_LOOKUP", "The operator form has no recorded name.");
-  return { ...pointer, name: record.name, fields: record, scope: "" };
+  const save = button(page, "Zapisz operatora").filter({ visible: true });
+  return { ...pointer, url: new URL(PATH.editOperator(pointer.id), origin).href,
+    name: record.name, fields: record, scope: "", editable: await save.count() === 1 && !await save.isDisabled() };
 }
 
 const digits = (value) => String(value ?? "").replace(/\D/gu, "");
-function operatorSignals(source, target) {
+export function operatorSignals(source, target) {
   return [
     [comparableUrl(source.website), comparableUrl(target.website)],
     [normalized(source.email), normalized(target.email)],
@@ -492,7 +498,10 @@ async function operatorFrom(scope, page) {
 }
 
 export async function readRound(page, pointer, origin) {
-  await navigate(page, PATH.conditions(pointer.id), origin);
+  const url = await navigate(page, PATH.conditions(pointer.id), origin);
+  if (url.pathname.match(roundPattern)?.[1] !== pointer.id) {
+    throw new MigrationError("ROUND_EDITOR_ID_MISMATCH", "The editor did not open the requested FundPilot recruitment.");
+  }
   const program = labeled(page, "Istniejący program");
   await program.waitFor();
   const fields = await readControls(page, {
@@ -504,13 +513,14 @@ export async function readRound(page, pointer, origin) {
     endDate: (s) => labeled(s, "Data zakończenia naboru"),
   });
   const selectedProgram = (await selectOptions(program)).find((o) => o.value === fields.programId);
-  const operatorId = numericId(fields.operatorId) ?? pointer.operatorId
-    ?? await operatorFrom(page, page) ?? numericId(selectedProgram?.operatorId);
+  const ownerIds = [...new Set([numericId(fields.operatorId), numericId(pointer.operatorId),
+    await operatorFrom(page, page)].filter(Boolean))];
+  const operatorId = ownerIds[0] ?? numericId(selectedProgram?.operatorId);
   const name = fields.name || pointer.name;
-  return { id: pointer.id, url: new URL(PATH.conditions(pointer.id), origin).href, name,
+  return { id: pointer.id, url: new URL(PATH.conditions(pointer.id), origin).href, name, ownerIds,
     operatorId, scope: operatorId || "", projectId: numericId(fields.programId),
-    fields: { ...fields, name },
-    draft: await visible(button(page, "Zapisz szkic")) === 1 };
+    fields: { ...fields, name }, storedFields: Object.keys(fields),
+    draft: await availableDraftSave(page) };
 }
 
 export async function findExistingRecruitment(page, recruitment, operatorId, {

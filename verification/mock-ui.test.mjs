@@ -68,7 +68,7 @@ async function fixture(t) {
   await writeFile(join(directory, ".auth/fundpilot.json"), JSON.stringify(auth));
 
   async function run(mode, expectedExit = 0, explicit = true, operatorMap,
-    { projectMap, interruptProject, inspectProjectId, verbose = false } = {}) {
+    { projectMap, mapFile, mapOutput, interruptProject, interruptDocuments, inspectProjectId, verbose = false } = {}) {
     let code = 0;
     let stderr;
     let stdout;
@@ -76,14 +76,18 @@ async function fixture(t) {
       BURBOT_MAPPER_URL: burbot.origin, BURBOT_MAPPER_TOKEN: token };
     const overridePath = join(directory, "imports/operator-map.json");
     const projectMapPath = join(directory, "imports/project-map.json");
+    const identityMapPath = join(directory, "imports/map-file.json");
     if (operatorMap) await writeFile(overridePath, JSON.stringify(operatorMap));
     if (projectMap) await writeFile(projectMapPath, JSON.stringify(projectMap));
+    if (mapFile) await writeFile(identityMapPath, JSON.stringify(mapFile));
     const container = basename(directory);
     const modeArgs = inspectProjectId ? ["--inspect-project-owner", inspectProjectId] : ["--mode", mode];
     const args = compose ? ["compose", "--project-directory", directory, "-f", join(cwd, "compose.yaml"),
       "-p", "fundpilot-mapper-ci", "run", "--rm", "--name", container, "mapper", ...modeArgs,
       ...(operatorMap ? ["--operator-map", "/input/operator-map.json"] : []),
       ...(projectMap ? ["--project-map", "/input/project-map.json"] : []),
+      ...(mapFile ? ["--map-file", "/input/map-file.json"] : []),
+      ...(mapOutput ? ["--map-output", "/output/" + mapOutput] : []),
       ...(explicit ? ["--input", "/input/burbot-portable.json"] : []),
       ...(verbose ? ["--verbose"] : [])] :
       ["src/mapper.mjs", ...modeArgs, "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
@@ -91,12 +95,14 @@ async function fixture(t) {
         "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
         ...(operatorMap ? ["--operator-map", overridePath] : []),
         ...(projectMap ? ["--project-map", projectMapPath] : []),
+        ...(mapFile ? ["--map-file", identityMapPath] : []),
+        ...(mapOutput ? ["--map-output", join(directory, "migration-output", mapOutput)] : []),
         ...(explicit ? ["--input", file] : []),
         ...(verbose ? ["--verbose"] : [])];
     try {
       const running = exec(compose ? "docker" : process.execPath, args, { cwd, signal: t.signal, timeout: 85_000, env });
-      if (interruptProject) {
-        remote.state.afterProjectCreate = async () => {
+      if (interruptProject || interruptDocuments) {
+        remote.state[interruptProject ? "afterProjectCreate" : "afterDocumentSave"] = async () => {
           if (compose) await exec("docker", ["kill", container], { cwd });
           else running.child.kill("SIGKILL");
         };
@@ -108,8 +114,9 @@ async function fixture(t) {
       stdout = error.stdout;
     } finally {
       if (interruptProject) remote.state.afterProjectCreate = null;
+      if (interruptDocuments) remote.state.afterDocumentSave = null;
     }
-    if (interruptProject) {
+    if (interruptProject || interruptDocuments) {
       assert.equal(code, compose ? 137 : "SIGKILL", stderr);
       return;
     }
@@ -125,6 +132,8 @@ async function fixture(t) {
     return { stdout, stderr, summary: await report("summary"), execution: await report("execution"),
       verification: await report("verification"), reconciliation: await report("reconciliation"), issues: await report("issues"),
       losses: await report("mapping-losses"), effective: await report("effective-recruitments"),
+      ...(mapFile && { updatedMap: await report((mapOutput ?? "map-file.updated.json").replace(/\.json$/u, "")),
+        mapReconciliation: await report("map-reconciliation") }),
       ...(mode === "reconcile" && { projectMapReview: await report("project-map.review") }) };
   }
   return { ...remote, run, burbot, inspect: (id, exit) => run("plan", exit, false, undefined, { inspectProjectId: id }),
@@ -391,6 +400,171 @@ const projectRow = (rows) => rows.find(({ entityType }) => entityType === "OPERA
 const roundRow = (rows) => rows.find(({ entityType }) => entityType === "RECRUITMENT");
 const projectWrites = (app) => app.state.writes.filter(({ action }) => action === "project").length;
 const roundWrites = (app) => app.state.writes.filter(({ action }) => action === "round").length;
+
+function fixtureIdentityMap(app, batch, operatorId, projectId, roundId = null) {
+  const [round, operator, project] = batch.objects;
+  const row = (source, targetId) => ({
+    sourceKey: source.key, sourceName: source.data.name ?? source.data.external_number, targetId,
+    action: targetId ? "REUSE_AND_ENRICH" : "CREATE_IF_MISSING", verification: targetId ? "SNAPSHOT_ONLY" : "NOT_MAPPED",
+  });
+  return {
+    schemaVersion: 1, kind: "burbot-fundpilot-identity-map",
+    metadata: { fundpilotOrigin: app.origin, namespace: "workspace", sourcePortableFile: "burbot-portable.json",
+      sourcePortableSha256: sha256(JSON.stringify(batch)), sensitiveAuthIncluded: false },
+    policy: { duplicateTolerance: "ALLOW_WHEN_NO_SAFE_MATCH" },
+    entities: {
+      operators: [row(operator, operatorId)],
+      projects: [{ ...row(project, projectId), sourceOperatorKey: operator.key, targetOperatorId: operatorId }],
+      recruitments: [{ ...row(round, roundId), sourceOperatorKey: operator.key, targetOperatorId: operatorId,
+        sourceProjectKey: project.key, targetProjectId: projectId }],
+    },
+    childMappings: { physicalFiles: {}, documentRequirements: {}, fundingVariants: {}, geographies: {}, serviceCategories: {} },
+    conflicts: [],
+    fundpilotSnapshot: {
+      institutions: app.state.operators.map(({ id, name }) => ({ id, name })),
+      projects: app.state.projects.map(({ id, name, operatorId }) => ({ id, name, institutionId: operatorId })),
+      recruitments: app.state.rounds.map(({ id, name, operatorId, values }) => ({
+        id, name, institutionId: operatorId, programId: values.programId ?? null,
+      })),
+    },
+  };
+}
+
+test("map-file repairs a mapped round and enriches existing records and child rows idempotently", {
+  timeout: 150_000,
+}, async (t) => {
+  const app = await fixture(t);
+  const batch = await input();
+  const [round, operator, project] = batch.objects;
+  const savedOperator = { ...operator.data, id: "8701", email: "old@operator.example", phone: operator.contacts[1].value };
+  const savedProject = { id: "8702", name: project.data.name, operatorId: savedOperator.id };
+  const savedRound = {
+    id: "8703", name: round.data.external_number, operatorId: savedOperator.id, official: round.data.source_number,
+    values: { programId: "", aidBasis: "mixed", eligible: "Stare zasady" }, files: [],
+    docs: [{ targetId: "8804", label: "Karta usługi", mode: "without_operator_template", purpose: "Zgłoszenie",
+      requirement: "conditional", condition: "Poprzedni warunek", description: "Dodatkowe dane" }],
+    variants: [{ service: "training", applicant: "enterprise", companySize: "mikro", rate: "63",
+      contribution: "monetary", companyCap: "14000", personCap: "2000", notes: "Limit na osobę." }],
+    geo: { OBEJMUJE: [], WYKLUCZA: [{ name: "Podkarpackie", code: "18" }] },
+  };
+  app.state.operators.push(savedOperator);
+  app.state.projects.push(savedProject);
+  app.state.rounds.push(savedRound);
+  await app.put(batch);
+  const mapFile = fixtureIdentityMap(app, batch, savedOperator.id, savedProject.id, savedRound.id);
+  mapFile.fundpilotSnapshot.recruitments[0].programId = null;
+  const options = { mapFile, mapOutput: "learned-map.json" };
+
+  const plan = await app.run("plan", 0, true, undefined, options);
+  assert.equal(app.state.writes.length, 0);
+  assert.equal(plan.updatedMap.entities.recruitments[0].verification, "SNAPSHOT_ONLY");
+  assert.equal(roundRow(plan.reconciliation).status, "UPDATE_AVAILABLE");
+  const readOnly = await app.run("reconcile", 0, true, undefined, options);
+  assert.ok(roundRow(readOnly.reconciliation).fieldDifferences.includes("projectId"));
+  assert.equal(app.state.writes.length, 0);
+
+  const applied = await app.run("apply", 0, true, undefined, options);
+  assert.equal(savedOperator.email, operator.contacts[0].value);
+  assert.equal(roundRow(applied.execution).status, "UPDATED");
+  assert.equal(savedRound.values.programId, savedProject.id);
+  assert.equal(savedRound.values.eligible, round.data.eligible_entities);
+  assert.equal(savedRound.values.aidBasis, "mixed");
+  assert.deepEqual(savedRound.variants.map(({ rate }) => rate).sort(), ["60", "75"]);
+  assert.equal(savedRound.geo.OBEJMUJE[0].code, "0225");
+  assert.deepEqual(savedRound.geo.WYKLUCZA.map(({ code }) => code).sort(), ["08", "18"]);
+  assert.equal(savedRound.files.length, 1);
+  assert.equal(savedRound.docs.length, 2);
+  const document = savedRound.docs.find(({ label }) => label === "Karta usługi");
+  assert.equal(document.condition, "Gdy wybór nastąpił w BUR.");
+  assert.equal(document.stage, "ZGLOSZENIE");
+  assert.equal(document.responsibility, "client");
+  assert.equal(document.originalFile, "");
+  assert.equal(document.sourceFile, savedRound.files[0].id);
+  assert.equal(applied.updatedMap.entities.recruitments[0].targetId, savedRound.id);
+  assert.equal(applied.updatedMap.entities.recruitments[0].verification, "VERIFIED");
+  assert.equal(Object.values(applied.updatedMap.childMappings.physicalFiles)[0].targetId, savedRound.files[0].id);
+  assert.ok(Object.values(applied.updatedMap.childMappings.documentRequirements).some((row) =>
+    row.targetId === "8804" && row.verification === "VERIFIED"));
+  assert.ok(Object.values(applied.updatedMap.childMappings.fundingVariants).every((row) =>
+    row.targetId === null && row.verification === "LOGICAL_ONLY"));
+  assert.equal(projectWrites(app), 0);
+  assert.equal(roundWrites(app), 0);
+
+  const writes = app.state.writes.length;
+  const updated = { mapFile: applied.updatedMap };
+  const repeated = await app.run("resume", 0, true, undefined, updated);
+  assert.equal(repeated.summary.counts.CREATED, 0);
+  assert.equal(repeated.summary.counts.UPDATED, 0);
+  assert.equal(app.state.writes.length, writes);
+  assert.equal((await app.run("verify", 0, true, undefined, updated)).summary.mapFile.pendingWrites, 0);
+
+  // Updating a new source revision keeps the existing row's identity when
+  // the target editor changes its positional IDs and a save is interrupted.
+  savedRound.docs.reverse();
+  round.files[1].metadata.condition = "Nowszy warunek po ponownym eksporcie";
+  await app.put(batch);
+  await app.run("resume", 0, true, undefined, { ...updated, interruptDocuments: true });
+  assert.equal(savedRound.docs.find(({ targetId }) => targetId === "8804")?.condition, round.files[1].metadata.condition);
+  const recovered = await app.run("reconcile", 0, true, undefined, updated);
+  assert.equal(recovered.summary.mapFile.pendingWrites, 0);
+  assert.equal(recovered.summary.mapFile.sourceChanged, true);
+  await app.run("resume", 0, true, undefined, updated);
+  assert.equal(savedRound.docs.length, 2);
+  assert.equal(savedRound.files.length, 1);
+  assert.equal(app.state.writes.length, writes + 1);
+});
+
+test("map-file replaces a stale wrong-owner hint and recovers a committed create after interruption", {
+  timeout: 120_000,
+}, async (t) => {
+  const { app, batch, round, project, targetOperator } = await recoveryFixture(t);
+  const other = { id: "8790", name: "Other FundPilot operator" };
+  const unrelated = { id: "8791", operatorId: other.id, name: project.data.name };
+  app.state.operators.push(other);
+  app.state.projects.push(unrelated);
+  app.state.rounds.push({ id: "8792", name: round.data.external_number, operatorId: other.id,
+    official: round.data.source_number, values: { programId: unrelated.id }, geo: { OBEJMUJE: [], WYKLUCZA: [] },
+    files: [], docs: [], variants: [] });
+  const mapFile = fixtureIdentityMap(app, batch, targetOperator.id, unrelated.id, "8792");
+  const options = { mapFile };
+  await app.run("apply", 0, true, undefined, { ...options, interruptProject: true });
+  assert.equal(app.state.projects.length, 2);
+  const created = app.state.projects.find((item) => item.operatorId === targetOperator.id);
+
+  const recon = await app.run("reconcile", 0, true, undefined, options);
+  assert.equal(projectRow(recon.reconciliation).target.id, created.id);
+  assert.ok(roundRow(recon.reconciliation).warnings.some(({ code }) => code === "STALE_MAP_TARGET"));
+  assert.equal(roundWrites(app), 0);
+  const resumed = await app.run("resume", 0, true, undefined, { mapFile: recon.updatedMap });
+  assert.equal(app.state.projects.length, 2);
+  assert.equal(app.state.rounds.length, 2);
+  assert.equal(app.state.rounds[0].operatorId, other.id);
+  assert.equal(app.state.rounds[0].values.programId, unrelated.id);
+  assert.equal(app.state.rounds[1].values.programId, created.id);
+  assert.equal(resumed.updatedMap.entities.projects[0].targetId, created.id);
+  assert.equal(resumed.summary.mapFile.ambiguousButCreated >= 1, true);
+  await app.run("apply", 0, true, undefined, options);
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 1);
+});
+
+test("map-file retains the mapped unlinked round when its draft editor cannot save", { timeout: 75_000 }, async (t) => {
+  const { app, batch, round, project, targetOperator } = await recoveryFixture(t);
+  const targetProject = { id: "8811", name: project.data.name, operatorId: targetOperator.id };
+  const targetRound = { id: "8812", name: round.data.external_number, operatorId: targetOperator.id,
+    official: round.data.source_number, values: {}, locked: true, files: [], docs: [], variants: [],
+    geo: { OBEJMUJE: [], WYKLUCZA: [] } };
+  app.state.projects.push(targetProject);
+  app.state.rounds.push(targetRound);
+  const mapFile = fixtureIdentityMap(app, batch, targetOperator.id, targetProject.id, targetRound.id);
+  const applied = await app.run("apply", 0, true, undefined, { mapFile });
+  const existing = roundRow(applied.execution);
+  assert.equal(existing.target.id, targetRound.id);
+  assert.ok(existing.unsupported.some(({ code, fields }) =>
+    code === "UNSUPPORTED_EXISTING_UPDATE" && fields.includes("projectId")));
+  assert.equal(applied.updatedMap.entities.recruitments[0].verification, "SNAPSHOT_ONLY");
+  assert.deepEqual(app.state.writes, []);
+});
 
 async function recoveryFixture(t) {
   const app = await fixture(t);

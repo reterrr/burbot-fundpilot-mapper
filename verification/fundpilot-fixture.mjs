@@ -62,7 +62,8 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
       other.values.programId === round.values.programId).flatMap(({ files }) => files) : round.files;
   const variant = (row, index) => {
     const fieldset = (name, label, entries) => choice(name, label, row[name], ["", ...entries]);
-    return '<fieldset data-variant><legend>Wariant ' + (index + 1) + '</legend>' +
+    return '<fieldset data-variant' + (row.targetId ? ' data-variant-id="' + html(row.targetId) + '"' : "") +
+      '><legend>Wariant ' + (index + 1) + '</legend>' +
       fieldset("service", "Rodzaj usługi", [["training", "Szkolenia"], ["counselling", "Doradztwo"], "__new"]) +
       fieldset("applicant", "Kategoria wnioskodawcy", ["enterprise", "employer_non_jsfp", "employer_jsfp"]) +
       fieldset("companySize", "Wielkość podmiotu", ["mikro", "male", "srednie", "duze"]) +
@@ -77,7 +78,8 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     const fieldset = (name, label, options, key = name) => choice(name, label, row[name], ["", ...options], id(key));
     const input = (name, label, key = name) => field(name, label, row[name], "text", id(key));
     const fileOptions = availableFiles(round).map((file) => [file.id, file.name]);
-    return '<fieldset data-document-row>' + input("label", "Nazwa dokumentu") + input("purpose", "Cel dokumentu") +
+    return '<fieldset data-document-row' + (row.targetId ? ' data-document-id="' + html(row.targetId) + '"' : "") + '>' +
+      input("label", "Nazwa dokumentu") + input("purpose", "Cel dokumentu") +
       fieldset("requirement", "Wymagalność", ["required", "conditional", "informational"]) +
       fieldset("signature", "Podpis", ["not_required", "required_file", "external_operator"]) +
       fieldset("mode", "Tryb", ["operator_template", "without_operator_template"]) +
@@ -98,6 +100,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
   }
   function roundPage(round, docs) {
     const values = round.values;
+    const save = round.locked ? saveButton.replace("<button ", "<button disabled ") : saveButton;
     if (docs) {
       return '<section role="region" aria-label="Dokumenty"><h1>Dokumenty</h1>' +
         field("filter", "Szukaj pliku", "", "search") +
@@ -108,14 +111,15 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
           '<p data-file-id="' + f.id + '">' + html(f.name) + "</p>").join("") : "<p>Brak plików</p>") +
         '<form data-write="docs/' + round.id + '"><section id="docs">' +
         round.docs.map((row, i) => doc(round, row, i)).join("") +
-        '</section><button type="button" id="add-doc">Dodaj dokument</button>' + saveButton + '</form></section>' +
+        '</section><button type="button" id="add-doc">Dodaj dokument</button>' + save + '</form></section>' +
         '<script>const blank=' + json(doc(round, {}, 9999)) + String.raw`;
 document.querySelector('#add-doc').onclick=()=>{
  const docs=document.querySelector('#docs');
  docs.insertAdjacentHTML('beforeend',blank.replaceAll('-9999','-'+docs.children.length));
 };
 globalThis.readDetails=()=>({rows:[...document.querySelectorAll('[data-document-row]')]
- .map(row=>Object.fromEntries([...row.querySelectorAll('input,select')].map(e=>[e.name,e.value])))});
+ .map(row=>({...Object.fromEntries([...row.querySelectorAll('input,select')].map(e=>[e.name,e.value])),
+   targetId:row.dataset.documentId}))});
 const picker=document.querySelector('input[type=file]');
 picker.onchange=()=>{
  const file=picker.files[0];
@@ -153,7 +157,7 @@ document.querySelector('#upload').onclick=async()=>{
       geo("OBEJMUJE", "Obszar kwalifikowalności", round.geo.OBEJMUJE) +
       geo("WYKLUCZA", "Wykluczone obszary", round.geo.WYKLUCZA) +
       '<div id="variants">' + round.variants.map(variant).join("") + '</div>' +
-      '<button type="button" id="add-variant">Dodaj wariant</button>' + saveButton + '</form></section>' +
+      '<button type="button" id="add-variant">Dodaj wariant</button>' + save + '</form></section>' +
       '<script>const variant=' + json(variant({}, 9998)) + String.raw`;
 document.querySelector('#add-variant').onclick=()=>{
  const variants=document.querySelector('#variants');
@@ -186,7 +190,8 @@ globalThis.readDetails=()=>{
     return {name,code};
   })]));
  const variants=[...document.querySelectorAll('[data-variant]')].map(row=>
-    Object.fromEntries([...row.querySelectorAll('input,select')].map(el=>[el.name,el.value])));
+    ({...Object.fromEntries([...row.querySelectorAll('input,select')].map(el=>[el.name,el.value])),
+      targetId:row.dataset.variantId}));
  return {geo,variants};
 };
 </script>`;
@@ -211,8 +216,9 @@ globalThis.readDetails=()=>{
       state.writes.push({ action, id, data });
       let redirect;
       if (action === "operator") {
-        const operator = { ...data, id: newId() };
-        state.operators.push(operator);
+        const existing = id && state.operators.find((operator) => operator.id === id);
+        const operator = existing ? Object.assign(existing, data) : { ...data, id: newId() };
+        if (!existing) state.operators.push(operator);
         if (state.loseOperatorResponse) {
           state.loseOperatorResponse = false;
           res.writeHead(503).end();
@@ -249,6 +255,7 @@ globalThis.readDetails=()=>{
         if (action === "conditions") {
           const { variants, geo, ...values } = data;
           Object.assign(round.values, values);
+          round.name = values.name ?? round.name;
           round.official = values.official;
           round.geo = geo;
           round.variants = variants;
@@ -257,6 +264,10 @@ globalThis.readDetails=()=>{
           round.files.push({ id: newId(), ...data });
         } else if (action === "docs") {
           round.docs = data.rows;
+          if (state.afterDocumentSave) {
+            await state.afterDocumentSave();
+            return;
+          }
           redirect = work(id) + "?tab=documents";
         } else return send("Unexpected operation", 400);
       }
@@ -321,10 +332,12 @@ globalThis.readDetails=()=>{
         "<p>Brak naborów</p>"));
     }
     if (url.pathname === admin + "/operators/new" || /\/operators\/\d+\/edit$/u.test(url.pathname)) {
-      const editing = state.operators.find((o) => operatorPath(o.id) === url.pathname) ?? {};
-      return send('<form data-write="operator">' + field("name", "Nazwa operatora", editing.name) +
-        field("website", "Strona WWW", editing.website) + field("email", "Email", editing.email) +
-        field("phone", "Telefon", editing.phone) + '<button>Zapisz operatora</button></form>');
+      const editing = state.operators.find((o) => operatorPath(o.id) === url.pathname);
+      if (!editing && url.pathname !== admin + "/operators/new") return send("Missing", 404);
+      return send('<form data-write="operator' + (editing ? "/" + editing.id : "") + '">' +
+        field("name", "Nazwa operatora", editing?.name) +
+        field("website", "Strona WWW", editing?.website) + field("email", "Email", editing?.email) +
+        field("phone", "Telefon", editing?.phone) + '<button>Zapisz operatora</button></form>');
     }
     const projectRead = url.pathname.match(/^\/api\/funding\/programs\/(\d+)$/u);
     if (projectRead) {
