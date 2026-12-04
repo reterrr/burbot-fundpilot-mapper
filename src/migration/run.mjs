@@ -61,7 +61,7 @@ function aliases(op, context) {
 }
 
 export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity, operatorMap = new Map(),
-  projectMap = new Map(), baseUrl, onProgress = () => {} }) {
+  projectMap = new Map(), fundingRatePolicy = "strict", baseUrl, onProgress = () => {} }) {
   if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, resume or verify.");
   const apply = mode === "apply" || mode === "resume";
   const projectKeys = new Set(plan.operations.filter(({ entityType }) => entityType === "OPERATOR_PROJECT")
@@ -71,7 +71,8 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   }
   const operationIndex = new Map(plan.operations.map((operation) => [operation.id, operation]));
   const recoveredKeys = new Set((plan.recoveredDependencies ?? []).map(({ key }) => key));
-  const mappings = new Map(plan.operations.map((operation) => [operation.id, mapOperation(operation, operationIndex)]));
+  const mappings = new Map(plan.operations.map((operation) =>
+    [operation.id, mapOperation(operation, operationIndex, { fundingRatePolicy })]));
   const duplicates = new Map();
   for (const operation of plan.operations) {
     const key = scopedDuplicateKey(operation, mappings.get(operation.id).fields);
@@ -181,7 +182,8 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         !(conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL" &&
           problems.every((problem) => problem.code === "FUNDING_RATE_UNREPRESENTABLE"));
       const mappingCompleteness = requiredLoss ? "BLOCKED" :
-        losses.length || skipped || conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL" ? "PARTIAL" : "FULL";
+        losses.length || skipped || ["REPRESENTATIVE_RATE_PROPOSAL", "MAXIMUM_CONDITIONAL_RATE"].includes(conversion.rule)
+          ? "PARTIAL" : "FULL";
       return {
         id, entityType, status, target, verifiedParent, sourceObjectId: operation.sourceObjectId, sourceRowKey: operation.sourceRowKey,
         sourceUrl: source.url ?? source.sourceUrl ?? source.originalSource?.url ?? source.sourceOrigins?.[0]?.url,
@@ -524,7 +526,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   };
   const reviewCounts = { identity: 0, financing: 0, geography: 0, documents: 0 };
   const reviewDetails = { ambiguousOperators: 0, ambiguousProjects: 0, representativeRates: 0,
-    confirmedTerytAreas: 0, unsupportedGeographyScopes: 0 };
+    maximumConditionalRates: 0, confirmedTerytAreas: 0, unsupportedGeographyScopes: 0 };
   const entities = {};
   const fileIssues = [];
   for (const result of results) {
@@ -542,6 +544,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       if (result.entityType === "OPERATOR_PROJECT") reviewDetails.ambiguousProjects++;
     }
     if (result.conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL") reviewDetails.representativeRates++;
+    if (result.conversion.rule === "MAXIMUM_CONDITIONAL_RATE") reviewDetails.maximumConditionalRates++;
     if (result.entityType === "GEOGRAPHY" && result.target) reviewDetails.confirmedTerytAreas++;
     if (result.conversion.rule === "GEOGRAPHY_SCOPE_RETAINED") reviewDetails.unsupportedGeographyScopes++;
     if (result.problems.some(({ code }) => code !== "BLOCKED_DEPENDENCY" && code !== "WAITING_FOR_PARENT")) {
@@ -558,7 +561,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     if (["UNAVAILABLE", "UNCONFIRMED", "UPLOAD_LIMIT"].includes(result.fileStatus)) fileIssues.push(result);
   }
   const summary = {
-    version: 1, mode, source: plan.source, operations: results.length,
+    version: 1, mode, fundingRatePolicy, source: plan.source, operations: results.length,
     totalBurbotEntities: plan.provenance?.objects.length ?? null,
     counts, existingFound: results.filter((r) => r.target && r.status !== "CREATED").length,
     verified: results.filter((r) => ["VERIFIED", "CREATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,

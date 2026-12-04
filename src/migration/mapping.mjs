@@ -57,7 +57,7 @@ function primaryContact(operator, kind) {
     kind === "EMAIL" ? normalized(value) : value.replace(/\D/gu, "")))] };
 }
 
-export function mapOperation(operation, sourceOperations) {
+export function mapOperation(operation, sourceOperations, { fundingRatePolicy = "strict" } = {}) {
   const { entityType, payload: p } = operation;
   const unsupported = [];
   const blocking = [];
@@ -172,7 +172,7 @@ export function mapOperation(operation, sourceOperations) {
       break;
     }
     case "FUNDING_VARIANT": {
-      ({ fields, conversion } = mapFundingVariant(p, { retain, reject, unmapped }));
+      ({ fields, conversion } = mapFundingVariant(p, { retain, reject, unmapped }, { fundingRatePolicy }));
       optional.push("notes");
       break;
     }

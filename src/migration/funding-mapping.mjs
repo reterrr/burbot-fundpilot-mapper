@@ -34,7 +34,7 @@ function readPercentages(rates, retain) {
 
 const pct = (value) => String(value).replace(".", ",") + "%";
 
-export function mapFundingVariant(p, { retain, reject, unmapped }) {
+export function mapFundingVariant(p, { retain, reject, unmapped }, { fundingRatePolicy = "strict" } = {}) {
   const companySize = readEnum(size, p.companySize);
   const applicant = companySize ? "enterprise" : readEnum(category, p.applicantCategory ?? p.companySize);
   if (!applicant || p.applicantCategory && readEnum(category, p.applicantCategory) !== applicant) {
@@ -45,7 +45,14 @@ export function mapFundingVariant(p, { retain, reject, unmapped }) {
   }
 
   const rates = readPercentages(p.subsidyPercent, retain);
-  const [selected] = Object.keys(rates);
+  const useMaximum = fundingRatePolicy === "maximum-conditional";
+  const highestRecorded = Object.entries(rates).reduce((best, entry) =>
+    !best || entry[1] > best[1] ? entry : best, null);
+  // Prefer an explicit declared maximum; otherwise use the highest recorded
+  // percentage. Never invent a rate absent from the source.
+  const selected = useMaximum
+    ? rates.max !== undefined ? "max" : highestRecorded?.[0]
+    : Object.keys(rates)[0];
   const rate = rates[selected];
   const conditional = Object.entries(p.sourceFields).filter(([field, value]) => supplied(value) &&
     /(?:condition|eligibility|rules)/iu.test(field));
@@ -55,17 +62,30 @@ export function mapFundingVariant(p, { retain, reject, unmapped }) {
   const invalidDefinition = Object.keys(rates).length !== Object.values(p.subsidyPercent).filter(supplied).length;
   const fixed = distinct.size === 1 && (rates.exact !== undefined ||
     rates.min !== undefined && rates.max === rates.min) && !conditional.length && !conditionalNotes && !invalidDefinition;
-  if (!fixed) {
+  // A declared maximum must not contradict any other source rate.
+  const inconsistentRange = rates.max !== undefined && Object.entries(rates)
+    .some(([kind, value]) => kind !== "max" && value > rates.max);
+  const confirmedMaximum = useMaximum && selected !== undefined && !invalidDefinition && !inconsistentRange;
+  if (!fixed && !confirmedMaximum) {
     reject("FUNDING_RATE_UNREPRESENTABLE", "refund_percent",
       selected ? "Pole liczbowe FundPilot może wpływać na obliczenia. Wybór wymaga potwierdzenia jednej obowiązującej stawki." :
         "Źródło nie zawiera prawidłowej stawki dla obowiązkowego pola FundPilot.");
   }
-  if (rates.min != null && rates.max != null && rates.min > rates.max) {
-    reject("INVALID_SUBSIDY_RANGE", "refund_percent_min", "Minimalna stawka przekracza stawkę maksymalną.");
+  if (inconsistentRange) {
+    reject("INVALID_SUBSIDY_RANGE", "refund_percent_max",
+      "Deklarowana stawka maksymalna jest niższa od innej stawki podanej w źródle.");
   }
 
   const notes = [];
-  if (selected && !fixed) {
+  if (confirmedMaximum && !fixed) {
+    const sourceMeaning = rates.max !== undefined ? "maksymalna stawka dofinansowania" :
+      "najwyższa stawka dofinansowania zapisana w Burbot";
+    notes.push(`UWAGA: ${pct(rate)} w FundPilot to ${sourceMeaning} („do ${pct(rate)}”), a nie gwarantowana stawka dla każdego przedsiębiorcy. Uprawnienie do tej stawki zależy od warunków programu.`);
+    const alternatives = Object.entries(rates).filter(([kind]) => kind !== selected);
+    if (alternatives.length) notes.push("Pozostałe stawki ze źródła: " +
+      alternatives.map(([kind, value]) => `${pct(value)} (${labels[kind]})`).join(", ") + ".");
+    retain(rateKeys[selected], "Warunkową stawkę maksymalną zapisano jako liczbę zgodnie z wybraną polityką; pozostałe stawki i warunki zachowano w notatce i raporcie.");
+  } else if (selected && !fixed) {
     notes.push(`Propozycja do weryfikacji z Burbota to ${pct(rate)} (${labels[selected]}).`);
     const alternatives = Object.entries(rates).filter(([kind]) => kind !== selected);
     if (alternatives.length) notes.push("Pozostałe stawki to " +
@@ -117,7 +137,9 @@ export function mapFundingVariant(p, { retain, reject, unmapped }) {
     fields: { applicant, companySize, service: p.serviceCategory?.label, rate, contribution: form,
       companyCap: cap("max_amount_pln", p.capsPln.perCompany), personCap: cap("max_per_person_pln", p.capsPln.perPerson),
       notes: notes.length ? notes.join(" ").replace(/\s+/gu, " ").trim() : undefined },
-    conversion: { rule: fixed ? "FIXED_RATE" : selected ? "REPRESENTATIVE_RATE_PROPOSAL" : "MISSING_RATE",
+    conversion: { rule: fixed ? "FIXED_RATE" : confirmedMaximum ? "MAXIMUM_CONDITIONAL_RATE" :
+      selected ? "REPRESENTATIVE_RATE_PROPOSAL" : "MISSING_RATE",
+      selectionPolicy: fundingRatePolicy,
       selected: selected ? { sourceField: rateKeys[selected], value: rate, meaning: labels[selected] } : null,
       alternatives: rates, universallyApplicable: fixed },
   };

@@ -196,3 +196,73 @@ test("plan reports a blocked financing write as a partial proposal alongside an 
   assert.equal(result["reconciliation.json"].find(({ entityType }) => entityType === "DOCUMENT_REQUIREMENT").status, "WAITING");
   assert.equal(result["effective-recruitments.json"].recruitments[0].documentRequirements.length, 1);
 });
+
+
+test("opt-in maximum-conditional funding rate preserves source conditions and refuses unknown rates", async () => {
+  const exportJson = await input();
+  const [round] = exportJson.objects;
+  round.financing = [
+    { key: "range", company_size: "SMALL", data: {
+      refund_percent_base: 50, refund_percent_standard: 70, refund_percent_max: 80,
+      conditional_rates: "80% tylko po spełnieniu kryteriów", notes: "Dodatkowe warunki."
+    } },
+    { key: "implicit-highest", company_size: "MICRO",
+      data: { refund_percent_base: 45, refund_percent_standard: 65 } },
+    { key: "max-only", company_size: "LARGE",
+      data: { refund_percent_max: 75, notes: "75% pod warunkiem kwalifikacji." } },
+    { key: "missing", company_size: "SMALL", data: {} },
+    { key: "contradiction", company_size: "SMALL",
+      data: { refund_percent_base: 90, refund_percent_max: 80 } },
+    { key: "invalid", company_size: "SMALL",
+      data: { refund_percent_standard: 70, refund_percent_max: 120 } },
+  ];
+  const { plan } = buildPlan(normalizePortable(exportJson));
+  const index = new Map(plan.operations.map((row) => [row.id, row]));
+  const funding = (key, policy = "strict") => mapOperation(
+    find(plan, "FUNDING_VARIANT", (row) => row.payload.importKey === key),
+    index, { fundingRatePolicy: policy });
+  const strict = funding("range");
+  assert.equal(strict.fields.rate, 50);
+  assert.ok(strict.blocking.some(({ code }) => code === "FUNDING_RATE_UNREPRESENTABLE"));
+  const chosen = funding("range", "maximum-conditional");
+  assert.equal(chosen.fields.rate, 80);
+  assert.equal(chosen.conversion.rule, "MAXIMUM_CONDITIONAL_RATE");
+  assert.equal(chosen.conversion.universallyApplicable, false);
+  assert.equal(chosen.conversion.selected.sourceField, "refund_percent_max");
+  assert.equal(chosen.blocking.length, 0);
+  assert.match(chosen.fields.notes, /80%.*nie gwarantowana.*50%.*70%.*kryteriów.*Dodatkowe warunki/u);
+  assert.ok(chosen.unsupported.some(({ field }) => field === "refund_percent_max"));
+  assert.equal(funding("implicit-highest", "maximum-conditional").fields.rate, 65);
+  assert.equal(funding("max-only", "maximum-conditional").fields.rate, 75);
+  assert.equal(funding("missing", "maximum-conditional").fields.rate, undefined);
+  assert.ok(funding("missing", "maximum-conditional").blocking
+    .some(({ code }) => code === "FUNDING_RATE_UNREPRESENTABLE"));
+  assert.ok(funding("contradiction", "maximum-conditional").blocking
+    .some(({ code }) => code === "INVALID_SUBSIDY_RANGE"));
+  assert.ok(funding("invalid", "maximum-conditional").blocking
+    .some(({ code }) => code === "FUNDING_RATE_UNREPRESENTABLE"));
+});
+
+test("maximum-conditional policy is auditable in read-only reports", async (t) => {
+  const exportJson = await input();
+  const [round] = exportJson.objects;
+  round.financing = [{ key: "conditional-rate", company_size: "MICRO",
+    data: { refund_percent_base: 50, refund_percent_max: 80,
+      notes: "80% jeśli uczestnik spełni dodatkowe warunki." } }];
+  const directory = await mkdtemp(join(tmpdir(), "mapper-maximum-rate-"));
+  const registry = await loadRegistry(directory, "fixture");
+  t.after(async () => { registry.close(); await rm(directory, { recursive: true, force: true }); });
+  const plan = buildPlan(normalizePortable(exportJson)).plan;
+  const reports = await migrate({ plan, registry, mode: "plan", fundingRatePolicy: "maximum-conditional",
+    remote: {
+      lookup: async () => ({ status: "NOT_FOUND" }),
+      write: () => assert.fail("A plan cannot write to FundPilot"),
+    } });
+  assert.equal(reports["summary.json"].fundingRatePolicy, "maximum-conditional");
+  assert.equal(reports["summary.json"].reviewDetails.maximumConditionalRates, 1);
+  const variant = reports["reconciliation.json"].find(({ entityType }) => entityType === "FUNDING_VARIANT");
+  assert.equal(variant.targetFields.rate, 80);
+  assert.equal(variant.conversion.rule, "MAXIMUM_CONDITIONAL_RATE");
+  assert.equal(variant.mappingCompleteness, "PARTIAL");
+  assert.ok(!variant.problems.some(({ code }) => code === "FUNDING_RATE_UNREPRESENTABLE"));
+});
