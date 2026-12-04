@@ -88,3 +88,21 @@ export function pendingProjectReview(entry) {
     requiredAction: "Run reconciliation with an export containing this project and its main operator.",
   };
 }
+
+export function projectMapReview(pendingWrites) {
+  return pendingWrites.map((entry) => {
+    const candidates = (entry.candidates ?? []).filter(({ exists, identityMatches }) => exists && identityMatches);
+    const eligible = candidates.filter(({ id, ownership, claimed }) => ownership === "UNKNOWN" && !claimed &&
+      (!entry.targetProjectId || entry.targetProjectId === id));
+    const projectId = eligible.length === 1 && positiveId(eligible[0].id) ? eligible[0].id : null;
+    return {
+      sourceProjectKey: entry.sourceProjectKey,
+      sourceOperatorKey: entry.sourceOperatorKey ?? null,
+      targetProjectId: projectId,
+      targetOperatorId: positiveId(entry.targetOperatorId) ? entry.targetOperatorId : null,
+      confirmed: false,
+      reason: entry.reason ?? entry.state,
+      candidates: candidates.map(({ id, url, ownership, ownerIds, claimed }) => ({ id, url, ownership, ownerIds, claimed })),
+    };
+  });
+}

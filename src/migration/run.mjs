@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { aliasesFor, mapOperation, scopedDuplicateKey } from "./mapping.mjs";
-import { pendingProjectReview, projectOperatorKey, projectReview, projectWasCreated } from "./project-recovery.mjs";
+import { pendingProjectReview, projectMapReview, projectOperatorKey, projectReview, projectWasCreated } from "./project-recovery.mjs";
 import { diagnostic, fingerprint, MigrationError, webUrl, writePrivate } from "./support.mjs";
 
 const supported = new Set(["plan", "reconcile", "apply", "resume", "verify"]);
@@ -564,6 +564,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   });
   return {
     "summary.json": summary,
+    ...(mode === "reconcile" && { "project-map.review.json": projectMapReview(projectReconciliation.pendingWrites) }),
     "effective-recruitments.json": { version: 1, source: plan.source, recruitments: plan.effectiveRecruitments ?? [] },
     "mapping-losses.json": { version: 1, source: plan.source, operations: content,
       unplaced: plan.inheritanceLosses ?? [], retainedSourceFields: plan.retainedFields ?? [],

@@ -1,5 +1,6 @@
 import { comparableUrl, diagnostic, normalized, MigrationError } from "../migration/support.mjs";
 import { valuesDiffer } from "../migration/mapping.mjs";
+import { observeProjectData } from "./project-owner-data.mjs";
 import { PATH, button, catalogue, chooseAll, labeled, link, navigate, numericId, projectTarget, readControls,
   selectOptions, settled, targetUrl, textControl, visible } from "./page.mjs";
 
@@ -146,8 +147,7 @@ function optionOwnership(option, kind) {
     .map((operatorId) => ({ kind, operatorId }));
 }
 
-async function readProjectOwnership(page, pointer, origin) {
-  const url = await navigate(page, pointer.url, origin);
+async function readProjectSelection(page, pointer, url) {
   const selector = projectSelector(page);
   await selector.waitFor();
   if (url.pathname !== PATH.library || url.searchParams.get("programId") !== pointer.id ||
@@ -169,6 +169,33 @@ async function readProjectOwnership(page, pointer, origin) {
     }
   }
   return { option, evidence };
+}
+
+export async function readProjectOwnership(page, pointer, origin, { detailed = false } = {}) {
+  const observer = observeProjectData(page, pointer.id, origin);
+  try {
+    const url = await navigate(page, pointer.url, origin);
+    const selection = await readProjectSelection(page, pointer, url);
+    const server = await observer.finish();
+    const evidence = selection.option ? [...selection.evidence, ...server.evidence] : [];
+    return { option: selection.option, evidence, ...(detailed && { server }) };
+  } finally {
+    observer.close();
+  }
+}
+
+export async function inspectProjectOwner(page, projectId, origin) {
+  const pointer = projectTarget(origin, projectId);
+  const { option, evidence, server } = await readProjectOwnership(page, pointer, origin, { detailed: true });
+  const operatorIds = [...new Set(evidence.map(({ operatorId }) => operatorId))];
+  const result = !option ? "PROJECT_SELECTION_UNCONFIRMED" : operatorIds.length > 1 ? "PROJECT_OWNER_CONFLICT" :
+    operatorIds.length === 1 ? "PROJECT_OWNER_CONFIRMED" : "PROJECT_OWNER_UNCONFIRMED";
+  return {
+    version: 1, projectId, projectUrl: pointer.url, result, operatorIds,
+    evidence: evidence.map((item) => ({ projectId, ...item })),
+    observations: option ? server.observations : [...server.evidence, ...server.observations],
+    responses: server.responses,
+  };
 }
 
 function projectIssue(code, message, candidates) {
@@ -248,7 +275,8 @@ export async function findExistingOperatorProject(page, project, operatorId, {
       return projectIssue("PROJECT_OWNER_MISMATCH", "Saved ownership evidence conflicts with the expected operator.", candidates);
     }
     if (!exact.length && matching.some(({ ownership }) => ownership === "UNKNOWN")) {
-      return projectIssue("PROJECT_OWNER_UNCONFIRMED", "The project is in FundPilot. Verify its ownership before using it.", candidates);
+      return projectIssue("PROJECT_OWNER_UNCONFIRMED",
+        "The project is in FundPilot. No authoritative owner was found in the saved UI or observed project data.", candidates);
     }
     if (candidates.length) {
       return projectIssue("PROJECT_IDENTITY_UNCONFIRMED", "Identify the saved FundPilot project that matches this Burbot project.", candidates);

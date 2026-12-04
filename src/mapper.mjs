@@ -1,9 +1,9 @@
 import { readFile, realpath } from "node:fs/promises";
-import { resolve, basename, dirname } from "node:path";
+import { resolve, basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { readPortableInput, normalizePortable, resolvePortableDependencies } from "./burbot/portable.mjs";
 import { BurbotApi } from "./burbot/mapper-api.mjs";
-import { connectFundPilot } from "./fundpilot/browser.mjs";
+import { connectFundPilot, inspectFundPilotProject } from "./fundpilot/browser.mjs";
 import { buildPlan } from "./migration/planner.mjs";
 import { migrate, writeReports } from "./migration/run.mjs";
 import { Files, MiB } from "./migration/files.mjs";
@@ -14,6 +14,7 @@ import { formatMigrationReview } from "./migration/review-links.mjs";
 import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
 
 const usage = `Usage: npm start -- [--input PATH] [--mode plan|reconcile|apply|verify|resume]
+       npm start -- --inspect-project-owner ID [--headed] [--out DIR]
 
 The default mode is plan. A single supported export in the input directory is selected automatically.
 
@@ -28,6 +29,8 @@ The default mode is plan. A single supported export in the input directory is se
   --namespace NAME     Identity namespace, default workspace
   --operator-map PATH  JSON object of Portable operator keys to confirmed FundPilot ID strings
   --project-map PATH   JSON array of explicitly confirmed project and main-operator associations (read-only modes)
+  --inspect-project-owner ID  Inspect one saved project with a read-only session
+  --headed              Show Chromium during the project inspection
   --confirm-production  Explicit authorization for apply/resume on fundpilot.pl
 `;
 
@@ -71,6 +74,33 @@ async function readOperatorMap(path) {
   throw new MigrationError("INVALID_OPERATOR_MAP", "Use a JSON object mapping stable operator keys to positive FundPilot ID strings.");
 }
 
+async function runProjectInspection(options, origin, output) {
+  const projectId = options["inspect-project-owner"];
+  if (!/^[1-9]\d{0,19}$/u.test(projectId)) {
+    throw new MigrationError("INVALID_PROJECT_ID", "Specify a positive FundPilot project ID.");
+  }
+  if (options.mode !== "plan" || options["confirm-production"]) {
+    throw new MigrationError("INSPECTION_READ_ONLY", "Run project inspection independently of migration modes.");
+  }
+  let report;
+  try {
+    report = await inspectFundPilotProject({ baseUrl: origin, authPath: options.auth, projectId, headed: options.headed });
+  } catch (error) {
+    report = { version: 1, projectId, result: "PROJECT_INSPECTION_FAILED",
+      problem: diagnostic(error, "Could not inspect the saved FundPilot project.") };
+  }
+  const filename = `project-owner-${projectId}.json`;
+  await writeReports(output, { [filename]: report });
+  const operators = report.operatorIds?.length ? " | FundPilot operators " + report.operatorIds.join(", ") : "";
+  console.log(`Project ${projectId} | ${report.result}${operators}`);
+  if (report.problem) console.log(report.problem.code + " " + report.problem.message);
+  if (report.result === "PROJECT_OWNER_UNCONFIRMED") {
+    console.log("The saved project was found. The inspected page and responses did not establish its owner.");
+  }
+  console.log("Project ownership report  " + join(output, filename));
+  if (report.result !== "PROJECT_OWNER_CONFIRMED") process.exitCode = report.problem ? 1 : 2;
+}
+
 async function main() {
   let options;
   try {
@@ -86,6 +116,8 @@ async function main() {
       namespace: { type: "string", default: "workspace" },
       "operator-map": { type: "string" },
       "project-map": { type: "string" },
+      "inspect-project-owner": { type: "string" },
+      headed: { type: "boolean" },
       "confirm-production": { type: "boolean" },
     } }));
   } catch {
@@ -98,6 +130,13 @@ async function main() {
   if (!["plan", "reconcile", "apply", "resume", "verify"].includes(options.mode)) {
     throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, verify or resume.");
   }
+  const target = webUrl(options["base-url"]);
+  if (!target || target.pathname !== "/" || target.search || target.hash) {
+    throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
+  }
+  const output = resolve(options.out);
+  if (options["inspect-project-owner"] !== undefined) return runProjectInspection(options, target.origin, output);
+  if (options.headed) throw new MigrationError("INVALID_OPTIONS", "Use --headed with --inspect-project-owner.");
   const readOnly = ["plan", "reconcile", "verify"].includes(options.mode);
   if (!readOnly && options["project-map"] !== undefined) {
     throw new MigrationError("INVALID_PROJECT_MAP", "Confirm project mappings in a read-only run before resuming.");
@@ -106,13 +145,8 @@ async function main() {
     throw new MigrationError("INVALID_NAMESPACE", "Choose a short namespace using letters, numbers, dots, underscores or dashes.");
   }
   const input = await readPortableInput(options.input, options["input-dir"]);
-  const output = resolve(options.out);
   if (dirname(await realpath(input.path)) === await realpath(output).catch(() => output)) {
     throw new MigrationError("OUTPUT_OVERLAP", "Choose an output directory separate from the input export.");
-  }
-  const target = webUrl(options["base-url"]);
-  if (!target || target.pathname !== "/" || target.search || target.hash) {
-    throw new MigrationError("INVALID_TARGET", "Set FUNDPILOT_URL to the FundPilot origin.");
   }
   const production = authorizeWrite(input.document, input.path, target, readOnly, options["confirm-production"]);
   const operatorMap = await readOperatorMap(options["operator-map"]);
@@ -187,6 +221,9 @@ async function main() {
   if (review) console.log(review);
   else console.log("No actionable issues or unmapped fields.");
   console.log("Complete issue list  " + resolve(output, "issues.json"));
+  if (options.mode === "reconcile" && pendingWrites.length) {
+    console.log("Unconfirmed project mappings for review  " + resolve(output, "project-map.review.json"));
+  }
   console.log("Mapping losses and inherited values  mapping-losses.json | effective-recruitments.json");
   const mapUnresolved = projectMap.size && [...projectMap].some(([key, { targetProjectId }]) =>
     !reports["reconciliation.json"].some((row) => row.sourceObjectId === key && row.projectVerification?.ownershipConfirmed &&

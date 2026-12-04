@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
 import { diagnostic, MigrationError, normalized, webUrl } from "../migration/support.mjs";
 import { findExistingOperator, findExistingOperatorProject, findExistingRecruitment, findExistingSharedProject,
-  identityLists, operatorControls, operatorPattern, projectOptions, roundControls, roundPattern } from "./identities.mjs";
+  identityLists, inspectProjectOwner, operatorControls, operatorPattern, projectOptions, roundControls, roundPattern } from "./identities.mjs";
 import { inspectDetail, linkRoundProject, writeDetail } from "./details.mjs";
 import { PATH, button, labeled, navigate, numericId, populate, projectTarget, projectTargetFromUrl,
   settled, targetUrl, textControl } from "./page.mjs";
@@ -45,7 +45,7 @@ export async function storageState(path) {
   }
 }
 
-export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOptions = {} }) {
+export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOptions = {}, checkOperatorPage = true }) {
   const state = await storageState(authPath);
   const target = webUrl(baseUrl);
   if (!target || target.pathname !== "/" || target.search || target.hash) {
@@ -65,16 +65,28 @@ export async function connectFundPilot({ baseUrl, authPath, readOnly, browserOpt
     page.setDefaultNavigationTimeout(20_000);
     const remote = new FundPilot(context, page, target.origin, readOnly);
     await remote.enableRequestGuard();
-    await navigate(page, PATH.operators, target.origin);
-    try {
-      await textControl(page, "Szukaj operatorów").waitFor();
-    } catch {
-      throw new MigrationError("AUTH_OR_UI_UNAVAILABLE", "The saved session must open the FundPilot operator administration page. Check its permissions or renew .auth/fundpilot.json.");
+    if (checkOperatorPage) {
+      await navigate(page, PATH.operators, target.origin);
+      try {
+        await textControl(page, "Szukaj operatorów").waitFor();
+      } catch {
+        throw new MigrationError("AUTH_OR_UI_UNAVAILABLE", "The saved session must open the FundPilot operator administration page. Check its permissions or renew .auth/fundpilot.json.");
+      }
     }
     return { remote, close: () => browser.close() };
   } catch (error) {
     await browser.close();
     throw error;
+  }
+}
+
+export async function inspectFundPilotProject({ baseUrl, authPath, projectId, headed }) {
+  const { remote, close } = await connectFundPilot({ baseUrl, authPath, readOnly: true, checkOperatorPage: false,
+    browserOptions: { headless: !headed } });
+  try {
+    return await inspectProjectOwner(remote.page, projectId, remote.origin);
+  } finally {
+    await close();
   }
 }
 

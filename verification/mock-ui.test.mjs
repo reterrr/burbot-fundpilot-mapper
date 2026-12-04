@@ -67,7 +67,8 @@ async function fixture(t) {
   };
   await writeFile(join(directory, ".auth/fundpilot.json"), JSON.stringify(auth));
 
-  async function run(mode, expectedExit = 0, explicit = true, operatorMap, { projectMap, interruptProject } = {}) {
+  async function run(mode, expectedExit = 0, explicit = true, operatorMap,
+    { projectMap, interruptProject, inspectProjectId } = {}) {
     let code = 0;
     let stderr;
     let stdout;
@@ -78,12 +79,13 @@ async function fixture(t) {
     if (operatorMap) await writeFile(overridePath, JSON.stringify(operatorMap));
     if (projectMap) await writeFile(projectMapPath, JSON.stringify(projectMap));
     const container = basename(directory);
+    const modeArgs = inspectProjectId ? ["--inspect-project-owner", inspectProjectId] : ["--mode", mode];
     const args = compose ? ["compose", "--project-directory", directory, "-f", join(cwd, "compose.yaml"),
-      "-p", "fundpilot-mapper-ci", "run", "--rm", "--name", container, "mapper", "--mode", mode,
+      "-p", "fundpilot-mapper-ci", "run", "--rm", "--name", container, "mapper", ...modeArgs,
       ...(operatorMap ? ["--operator-map", "/input/operator-map.json"] : []),
       ...(projectMap ? ["--project-map", "/input/project-map.json"] : []),
       ...(explicit ? ["--input", "/input/burbot-portable.json"] : [])] :
-      ["src/mapper.mjs", "--mode", mode, "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
+      ["src/mapper.mjs", ...modeArgs, "--base-url", baseUrl, "--input-dir", join(directory, "imports"),
         "--data", join(directory, "migration-data"), "--out", join(directory, "migration-output"),
         "--downloads", join(directory, "downloads"), "--auth", join(directory, ".auth/fundpilot.json"),
         ...(operatorMap ? ["--operator-map", overridePath] : []),
@@ -114,14 +116,17 @@ async function fixture(t) {
       return JSON.parse(await readFile(path, "utf8"));
     };
     if (code !== expectedExit) {
-      const details = await report("verification").catch(() => null);
+      const details = await report(inspectProjectId ? "project-owner-" + inspectProjectId : "verification").catch(() => null);
       assert.equal(code, expectedExit, [stderr, JSON.stringify(details)].filter(Boolean).join("\n"));
     }
+    if (inspectProjectId) return { stdout, report: await report("project-owner-" + inspectProjectId) };
     return { stdout, summary: await report("summary"), execution: await report("execution"),
       verification: await report("verification"), reconciliation: await report("reconciliation"), issues: await report("issues"),
-      losses: await report("mapping-losses"), effective: await report("effective-recruitments") };
+      losses: await report("mapping-losses"), effective: await report("effective-recruitments"),
+      ...(mode === "reconcile" && { projectMapReview: await report("project-map.review") }) };
   }
-  return { ...remote, run, burbot, async checkpoint(id, update) {
+  return { ...remote, run, burbot, inspect: (id, exit) => run("plan", exit, false, undefined, { inspectProjectId: id }),
+    async checkpoint(id, update) {
     const registry = await loadRegistry(join(directory, "migration-data"), JSON.stringify([baseUrl, "workspace"]));
     try {
       const checkpoint = registry.get([id]);
@@ -340,6 +345,98 @@ async function recoveryFixture(t) {
   await app.put(batch);
   return { app, batch, round, operator, project, targetOperator };
 }
+
+test("the focused inspector reads one project's actual network data without loading an export", { timeout: 45_000 }, async (t) => {
+  const app = await fixture(t);
+  const project = { id: "8401", name: "Network-backed project", operatorId: "8501" };
+  app.state.projects.push(project);
+  app.state.hideProjectOwner = true;
+  app.state.projectOwnerSurface = "json";
+  app.state.tryProjectWriteDuringRead = true;
+
+  const { report, stdout } = await app.inspect(project.id, 0);
+  assert.equal(report.result, "PROJECT_OWNER_CONFIRMED");
+  assert.deepEqual(report.operatorIds, [project.operatorId]);
+  assert.deepEqual(report.evidence, [{
+    projectId: project.id, operatorId: project.operatorId, kind: "SERVER_PROJECT_JSON",
+    endpointPath: "/api/funding/programs/" + project.id,
+    projectFieldPath: "$.data.id", operatorFieldPath: "$.data.operatorId", authoritative: true,
+  }]);
+  assert.match(stdout, /PROJECT_OWNER_CONFIRMED/u);
+  const serialized = JSON.stringify(report);
+  for (const secret of ["unrelated-response-cookie", "unrelated-query-token", "private unrelated response text", "fixture_only"]) {
+    assert.ok(!serialized.includes(secret));
+  }
+  assert.deepEqual(app.state.requests, [
+    ["GET", "/dashboard/funding/library"],
+    ["GET", "/api/funding/programs/" + project.id],
+  ]);
+  assert.deepEqual(app.state.writes, []);
+});
+
+test("a pending project gets an unsigned review row and can recover from a saved server-rendered owner", {
+  timeout: 120_000,
+}, async (t) => {
+  const { app, project, operator, targetOperator } = await recoveryFixture(t);
+  app.state.projectResponse = "location";
+  app.state.hideProjectOwner = true;
+  app.state.projectOwnerSurface = "flight";
+  app.state.inspectFormDefaults = true;
+  const attempted = await app.run("apply", 2);
+  const [persisted] = app.state.projects;
+  assert.equal(projectRow(attempted.execution).problems[0].code, "PROJECT_OWNER_UNCONFIRMED");
+
+  const { report } = await app.inspect(persisted.id, 2);
+  assert.equal(report.result, "PROJECT_OWNER_UNCONFIRMED");
+  assert.deepEqual(report.evidence, []);
+  assert.equal(report.observations[0].authoritative, false);
+  assert.equal(report.observations[0].operatorId, targetOperator.id);
+
+  const pending = await app.run("reconcile", 2);
+  assert.deepEqual(pending.projectMapReview.map(({ candidates, ...row }) => row), [{
+    sourceProjectKey: project.key, sourceOperatorKey: operator.key, targetProjectId: persisted.id,
+    targetOperatorId: targetOperator.id, confirmed: false, reason: "PROJECT_OWNER_UNCONFIRMED",
+  }]);
+  assert.equal(pending.summary.projectReconciliation.pendingWrites.length, 1);
+  assert.equal(roundWrites(app), 0);
+
+  app.state.inspectFormDefaults = false;
+  const recovered = await app.run("reconcile");
+  const resolved = projectRow(recovered.reconciliation);
+  assert.equal(resolved.target.id, persisted.id);
+  assert.equal(resolved.target.operatorId, targetOperator.id);
+  assert.equal(resolved.projectVerification.recovered, true);
+  assert.ok(resolved.lookup.candidates[0].evidence.some(({ kind, operatorFieldPath }) =>
+    kind === "SERVER_RENDERED_PROJECT" && operatorFieldPath === "$.rows[a][3].program.operatorId"));
+  assert.deepEqual(recovered.projectMapReview, []);
+  assert.equal(projectWrites(app), 1);
+  assert.equal(roundWrites(app), 0);
+  await app.run("resume");
+  assert.equal(projectWrites(app), 1);
+  assert.equal(app.state.rounds[0].values.programId, persisted.id);
+});
+
+test("conflicting saved server owners remain unresolved even with a proposed manual mapping", {
+  timeout: 70_000,
+}, async (t) => {
+  const { app, project, operator, targetOperator } = await recoveryFixture(t);
+  const target = { id: "8601", name: project.data.name, operatorId: targetOperator.id };
+  app.state.projects.push(target);
+  app.state.hideProjectOwner = true;
+  app.state.projectOwnerSurface = "json flight";
+  app.state.projectReadDelay = 400;
+  app.state.jsonProjectOwner = "8602";
+  const { report } = await app.inspect(target.id, 2);
+  assert.equal(report.result, "PROJECT_OWNER_CONFLICT");
+  assert.deepEqual(report.operatorIds.slice().sort(), [targetOperator.id, app.state.jsonProjectOwner].sort());
+  const reviewed = await app.run("reconcile", 2, true, undefined, { projectMap: [{
+    sourceProjectKey: project.key, sourceOperatorKey: operator.key, targetProjectId: target.id,
+    targetOperatorId: targetOperator.id, confirmed: true,
+  }] });
+  assert.equal(projectRow(reviewed.reconciliation).problems[0].code, "PROJECT_OWNER_MISMATCH");
+  assert.equal(roundRow(reviewed.reconciliation).recruitmentReadiness, "BLOCKED_OWNERSHIP_MISMATCH");
+  assert.deepEqual(app.state.writes, []);
+});
 
 test("verifies the project from an authoritative creation response when the catalogue exposes no owner", {
   timeout: 100_000,

@@ -47,7 +47,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, hideOperatorEdit: false, showProjectCreateControl: false,
-    shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false,
+    shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false, projectOwnerSurface: null,
   };
   let nextId = 700;
   const newId = () => String(++nextId);
@@ -299,18 +299,43 @@ globalThis.readDetails=()=>{
         field("website", "Strona WWW", editing.website) + field("email", "Email", editing.email) +
         field("phone", "Telefon", editing.phone) + '<button>Zapisz operatora</button></form>');
     }
+    const projectRead = url.pathname.match(/^\/api\/funding\/programs\/(\d+)$/u);
+    if (projectRead) {
+      const project = state.projects.find(({ id }) => id === projectRead[1]);
+      if (!project) return send("Missing", 404);
+      return res.writeHead(200, { "content-type": "application/json", "set-cookie": "fixture=unrelated-response-cookie" })
+        .end(JSON.stringify({ data: {
+          id: project.id, operatorId: state.jsonProjectOwner ?? project.operatorId, notes: "private unrelated response text",
+        } }));
+    }
     if (url.pathname === library) {
       if (state.projectFailure) return send("Service unavailable", 503);
       const selected = state.projects.find((project) => project.id === url.searchParams.get("programId"));
       const evidence = selected?.verifiedOperatorId ?
         '<a href="' + operatorPath(selected.verifiedOperatorId) + '">Potwierdzony operator</a>' : "";
+      let serverData = "";
+      if (selected && state.projectOwnerSurface?.includes("json")) {
+        const path = "/api/funding/programs/" + selected.id + "?fixture-signed-query=unrelated-query-token";
+        serverData += '<script>setTimeout(() => { void fetch(' + json(path) + ') }, ' +
+          Number(state.projectReadDelay ?? 0) + ')</script>';
+      }
+      if (state.tryProjectWriteDuringRead) {
+        serverData += '<script>fetch("/api/project", {method:"POST", body:"{}"}).catch(() => {})</script>';
+      }
+      if (selected && state.projectOwnerSurface?.includes("flight")) {
+        const model = state.inspectFormDefaults ? { createForm: { program: { id: selected.id, operatorId: selected.operatorId } } } :
+          { program: { id: selected.id, operatorId: selected.operatorId } };
+        const stream = "a:" + JSON.stringify(["$", "$L1", null, model]) + "\n";
+        serverData += '<script>self.__next_f=self.__next_f||[]</script><script>self.__next_f.push(' +
+          json([1, stream.slice(0, 29)]) + ')</script><script>self.__next_f.push(' + json([1, stream.slice(29)]) + ')</script>';
+      }
       const ownerChoice = choice("operatorId", "Operator finansujący", state.showProjectCreateControl ? "140" : "", operatorOptions());
       return send('<section aria-label="Projekt operatora">' +
         choice("library-project", "Projekt operatora", url.searchParams.get("programId"), projectOptions()) + evidence +
         '<button onclick="this.nextElementSibling.hidden=false">Dodaj projekt operatora</button>' +
         '<form ' + (state.showProjectCreateControl ? "" : "hidden ") + 'data-write="project">' +
         (state.showProjectCreateControl ? ownerChoice.replace("<select ", "<select disabled ") : ownerChoice) +
-        field("name", "Nazwa projektu operatora") + '<button>Dodaj projekt</button></form></section>');
+        field("name", "Nazwa projektu operatora") + '<button>Dodaj projekt</button></form></section>' + serverData);
     }
     if (url.pathname === admin + "/rounds/new") {
       return send('<form data-write="round">' + choice("operatorId", "Operator", "", operatorOptions()) +

@@ -126,6 +126,37 @@ Use the equivalent URL for an alternate instance. Renew the session when the
 mapper reports that the saved session is missing, expired or lacks access.
 Playwright reads the file from a read-only mount.
 
+### Inspect one project's owner
+
+Use the saved FundPilot session in the mapper checkout. On a host with a
+graphical session and the pinned Chromium installed, this command opens
+project 34 in Chromium, inspects its saved data, and closes the browser.
+
+```sh
+npm start -- --inspect-project-owner 34 --headed --base-url https://fundpilot.pl \
+  --auth .auth/fundpilot.json --out migration-output/inspect-project-34
+```
+
+In Compose, use `docker compose run --rm mapper --inspect-project-owner 34
+--out /output/inspect-project-34` for the headless inspection. Both use a
+read-only FundPilot session and skip the Portable export and migration
+registry. Prepare the host browser with `npm ci` and
+`npx playwright install chromium` if needed.
+
+The inspector uses the existing project URL and observes the same-origin
+GET responses initiated by that page. It examines JSON, Next.js Flight
+models, and structured data embedded in the returned HTML. The report
+`project-owner-34.json` contains sanitized endpoint paths, relevant field
+paths, IDs, and evidence. It omits URL queries, credentials, cookies, headers
+and raw response content. Field paths using `[field]` and endpoint paths
+using `:segment` have had unrecognized names redacted.
+
+Reconciliation can use explicit owner IDs in a saved project record bound
+to the selected project ID. The inspector lists project-shaped form values
+and ambiguous associations as observations for review. An inconclusive
+inspection or conflicting evidence exits with status 2. A session or
+navigation error exits with status 1 and describes the error in the report.
+
 ### Apply, verify and resume
 
 For an interrupted production migration, complete [production project reconciliation](#production-project-reconciliation)
@@ -248,12 +279,15 @@ upload. Other requirements and recruitment details can continue.
    `projectReconciliation.pendingWrites`, including attempts omitted from
    the input. Exit code 2 means at least one project write is still pending,
    a supplied mapping could not be verified, or a lookup failed.
+   The same output directory contains `project-map.review.json` with
+   proposed rows for pending project writes. Each row has `confirmed: false`.
+   A blank target ID needs review of the candidates or a fresh lookup.
 2. Resolve each pending association. If FundPilot exposes no owner on the
    project, independently verify the association with a FundPilot
    administrator or a saved FundPilot record that identifies both IDs. Use
    the verified IDs and exact Burbot keys in `imports/project-map.json`.
-   Set `confirmed` to `true` for each association you verified. Example
-   values below come from a fixture.
+   Copy only the rows you verified from `project-map.review.json` and set
+   `confirmed` to `true` in those rows. Example values below come from a fixture.
 
    ```json
    [
