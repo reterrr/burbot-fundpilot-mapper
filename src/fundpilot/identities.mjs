@@ -347,6 +347,33 @@ async function selectRoundAction(actions, roundName) {
   return { action: null, diagnostic: { ...diagnostic, method: "AMBIGUOUS" } };
 }
 
+// Restore the actual catalogue URL rather than a modal URL, and validate the
+// SAME list position after navigation. Namesake rounds are legal: requiring a
+// globally unique title incorrectly marks an otherwise complete list as failed.
+async function restoreRecruitmentList(page, origin, catalogueUrl, row, name, expectedCount, onStep, rowPosition) {
+  onStep("RESTORE_LIST", { rowPosition });
+  const url = new URL(catalogueUrl);
+  if (url.origin !== origin || url.pathname !== PATH.funding) {
+    throw new MigrationError("INCOMPLETE_LOOKUP",
+      "The recruitment editor did not originate from the FundPilot catalogue.");
+  }
+  url.searchParams.delete("roundId");
+  await navigate(page, url.href, origin);
+  await page.getByRole("searchbox", { name: "Szukaj naboru", exact: true })
+    .waitFor({ state: "visible" });
+  const rows = button(page, openRound).filter({ visible: true });
+  const restoredCount = await rows.count();
+  const restoredName = restoredCount === expectedCount ?
+    (await row.getAttribute("aria-label") ?? await row.innerText()).replace(openRound, "").trim() : "";
+  const positionMatches = restoredCount === expectedCount && normalized(restoredName) === normalized(name);
+  onStep("RESTORE_LIST", { rowPosition, expectedRows: expectedCount, restoredRows: restoredCount,
+    positionMatches });
+  if (!positionMatches) {
+    throw new MigrationError("RECRUITMENT_LIST_CHANGED",
+      "The recruitment list changed after opening the editor; lookup cannot continue safely.");
+  }
+}
+
 async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
   const pattern = /^Zmień warunki i źródła$/u;
   onStep("NAVIGATE_FUNDING");
@@ -372,6 +399,8 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
       // Read the control ID before the click: opening a round can re-render the
       // listing into a modal, invalidating the original row locator.
       const panelId = await row.getAttribute("aria-controls");
+      const catalogueUrl = page.url();
+      const catalogueCount = await button(page, openRound).filter({ visible: true }).count();
       onStep("EXPAND_ROW");
       await row.click();
       const panel = panelId ? page.locator("[id=" + JSON.stringify(panelId) + "]") : page;
@@ -406,13 +435,8 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
           throw new MigrationError("INCOMPLETE_LOOKUP",
             "The first-version editor does not match the selected recruitment.");
         }
-        onStep("RESTORE_LIST");
-        await navigate(page, PATH.funding, origin);
-        await page.getByRole("searchbox", { name: "Szukaj naboru", exact: true }).waitFor();
-        if (await visible(button(page, "Otwórz nabór " + name)) !== 1) {
-          throw new MigrationError("INCOMPLETE_LOOKUP",
-            "The selected recruitment list page could not be restored.");
-        }
+        await restoreRecruitmentList(page, origin, catalogueUrl, row, name,
+          catalogueCount, onStep, rowPosition);
         return { ...pointer, name, operatorId };
       }
       // Older/versioned rounds expose 'Zmień warunki i źródła'. The live UI
@@ -439,7 +463,6 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
           "The selected editor link does not match the opened recruitment.");
       }
       if (!pointer) {
-        const previousUrl = page.url();
         onStep("OPEN_EDITOR", { rowPosition });
         await selectedEdit.click();
         await page.waitForURL((url) => url.origin === origin && roundPattern.test(url.pathname));
@@ -448,23 +471,11 @@ async function listRecruitments(page, origin, { onStep = () => {} } = {}) {
           throw new MigrationError("ROUND_EDITOR_ID_MISMATCH",
             "The opened editor does not match the selected recruitment.");
         }
-        onStep("RESTORE_LIST", { rowPosition });
-        // 'previousUrl' may be /dashboard/admin/funding?roundId=286. Navigating
-        // there reopens the round modal and hides/blocks the underlying list.
-        // Preserve pagination/filter query parameters but remove modal state.
-        const listUrl = new URL(previousUrl);
-        if (listUrl.origin !== origin || listUrl.pathname !== PATH.funding) {
-          throw new MigrationError("INCOMPLETE_LOOKUP",
-            "The recruitment editor did not originate from the FundPilot list.");
-        }
-        listUrl.searchParams.delete("roundId");
-        await navigate(page, listUrl.href, origin);
-        await page.getByRole("searchbox", { name: "Szukaj naboru", exact: true })
-          .waitFor({ state: "visible" });
-        if (await visible(button(page, "Otwórz nabór " + name)) !== 1) {
-          throw new MigrationError("INCOMPLETE_LOOKUP", "The selected recruitment list page could not be restored.");
-        }
       }
+      // Also close the modal when the editor was an <a href> and no click was
+      // needed: otherwise the next catalogue item could be covered by it.
+      await restoreRecruitmentList(page, origin, catalogueUrl, row, name,
+        catalogueCount, onStep, rowPosition);
       return { ...pointer, name, operatorId: relatedOperator };
     },
   });
