@@ -199,6 +199,9 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   const projectId = "62";
   const recruitmentId = "279";
   app.state.firstVersionModal = true;
+  // Production may expose a duplicate visible action outside the selected modal.
+  // Selecting the wrong one would navigate to a different saved recruitment.
+  app.state.duplicateFirstVersionAction = true;
   app.state.operators.push({ id: operatorId, name: operator.data.name, website: operator.data.website,
     email: operator.contacts[0].value, phone: operator.contacts[1].value });
   app.state.projects.push({ id: projectId, name: project.data.name, operatorId });
@@ -210,7 +213,7 @@ test("reconcile follows the first-version modal without creating a FundPilot ver
   const existing = result.reconciliation.find((row) => row.entityType === "RECRUITMENT");
   assert.equal(existing.status, "EXISTS", JSON.stringify(existing));
   assert.equal(existing.target.id, recruitmentId);
-  assert.equal(app.state.firstVersionOpens, 1, "the first-version button must open its editor");
+  assert.equal(app.state.firstVersionOpens, 1, "only the active modal's button must open its editor");
   assert.equal(app.state.writes.length, 0, "discovery must never submit a new version");
 });
 
