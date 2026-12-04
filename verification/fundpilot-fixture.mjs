@@ -47,7 +47,7 @@ export async function serveFundPilot({ listen = "127.0.0.1" } = {}) {
     requests: [], writes: [], operators: [], projects: [], rounds: [],
     operatorFailure: false, projectFailure: false, opaqueOperatorPagination: false, loseOperatorResponse: false,
     loseRoundResponse: false, expire: false, expandRound: false, firstVersionModal: false,
-    firstVersionOpens: 0, duplicateFirstVersionAction: false,
+    firstVersionOpens: 0, duplicateFirstVersionAction: false, unmarkedFirstVersionOverlay: false,
     hideOperatorEdit: false, showProjectCreateControl: false,
     shareProjectFiles: false, projectResponse: "resource", hideProjectOwner: false, projectOwnerSurface: null,
   };
@@ -290,7 +290,8 @@ globalThis.readDetails=()=>{
         const list = state.rounds.map((r) =>
           '<button aria-label="Otwórz nabór ' + html(r.name) + '" onclick="location.href=\'' +
           admin + '?roundId=' + r.id + '\'">' + html(r.name) + '</button>').join("");
-        const modal = selected ? '<div role="dialog" aria-label="Szczegóły naboru">' +
+        const modal = selected ? '<div ' + (state.unmarkedFirstVersionOverlay ? "" :
+          'role="dialog" aria-label="Szczegóły naboru"') + '>' +
           '<h2>' + html(selected.name) + '</h2><p>Nie utworzono jeszcze pierwszej wersji.</p>' +
           '<button onclick="location.href=\'' + work(selected.id) +
           '?firstVersion=1\'">Utwórz pierwszą wersję</button></div>' : "";
