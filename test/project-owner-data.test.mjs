@@ -41,8 +41,8 @@ test("FundPilot saved programs[].institutionId confirms the operator that owns a
     },
     {
       projectId, operatorId: "999", kind: "SERVER_PROJECT_JSON", endpointPath: "/api/admin/funding/library",
-      projectFieldPath: "$.allRoundOptions[0].programId",
-      operatorFieldPath: "$.allRoundOptions[0].institutionId",
+      projectFieldPath: "$.[field][0].programId",
+      operatorFieldPath: "$.[field][0].institutionId",
       authoritative: false,
     },
   ].reverse());
