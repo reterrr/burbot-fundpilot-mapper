@@ -368,7 +368,7 @@ test("a successful ID-only response stays pending until a reviewed mapping and r
   const { app, batch, round, operator, project, targetOperator } = await recoveryFixture(t);
   app.state.projectResponse = "location";
   app.state.hideProjectOwner = true;
-  const applied = await app.run("apply");
+  const applied = await app.run("apply", 2);
   const unconfirmed = projectRow(applied.execution);
   const [persisted] = app.state.projects;
   const initialCheckpoint = await app.checkpoint(unconfirmed.id);

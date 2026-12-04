@@ -192,7 +192,7 @@ async function main() {
     !reports["reconciliation.json"].some((row) => row.sourceObjectId === key && row.projectVerification?.ownershipConfirmed &&
       row.target?.id === targetProjectId));
   if (connectionProblem) process.exitCode = 1;
-  else if (writeBlocker || mapUnresolved || counts.FAILED || options.mode === "reconcile" && pendingWrites.length ||
+  else if (writeBlocker || mapUnresolved || counts.FAILED || (options.mode !== "plan" && pendingWrites.length) ||
       options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE)) {
     process.exitCode = 2;
   }

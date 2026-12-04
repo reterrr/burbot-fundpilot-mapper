@@ -190,8 +190,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       return done(status, { problems: [problem] });
     };
     const unverifiedProject = () => {
-      const problem = actual.problem ?? issue("PROJECT_IDENTITY_UNCONFIRMED",
-        "The project submit has no verified FundPilot identity.");
+      const problem = actual.problem ?? (entry?.pending && !entry.target && actual.status === "NOT_FOUND" ?
+        issue("WRITE_OUTCOME_UNKNOWN", "The previous project submit has no confirmed match in the catalogue.") :
+        issue("PROJECT_IDENTITY_UNCONFIRMED", "The project has no verified FundPilot identity."));
       if (problem.code === "WRITE_OUTCOME_UNKNOWN" && entry?.projectWrite?.problem?.code === "WRITE_REJECTED") {
         return projectProblem(entry.projectWrite.problem);
       }
@@ -303,9 +304,12 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         verifiedFileIds: asset ? registry.verifiedFileIds?.(asset.sha256) ?? [] : [],
         otherProjectMapped: (target) => registry.targetClaimed(target, "OPERATOR_PROJECT", entry),
       };
-      const recover = () => remote.lookup(request, entry);
+      const recover = async () => {
+        const result = await remote.lookup(request, entry);
+        if (!outcomes.has(result?.status)) throw new MigrationError("INVALID_LOOKUP", "FundPilot returned an unknown discovery result.");
+        return result;
+      };
       actual = await recover();
-      if (!outcomes.has(actual?.status)) throw new MigrationError("INVALID_LOOKUP", "FundPilot returned an unknown discovery result.");
       const recoveredParent = entityType === "RECRUITMENT" &&
         context.parents.some(({ projectVerification }) => projectVerification?.recovered);
 
@@ -336,9 +340,10 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
               return;
             }
             const conflict = entry.target?.id && entry.target.id !== target.id;
+            const observations = entry.projectWrite.evidence;
             record("TARGET_OBSERVED", {
               target: entry.target ?? target,
-              projectWrite: { ...entry.projectWrite, evidence: [...entry.projectWrite.evidence, evidence] },
+              projectWrite: { ...entry.projectWrite, evidence: evidence ? [...observations, evidence] : observations },
             });
             if (conflict) throw new MigrationError("PROJECT_IDENTITY_UNCONFIRMED", "The write returned different FundPilot project IDs.");
           },

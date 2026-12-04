@@ -24,13 +24,13 @@ async function observeProjectResponse(response, origin, name, observe) {
   const body = await responseJson(response);
   const redirect = projectTargetFromUrl(body?.redirect, origin);
   if (redirect && redirect.id !== location?.id) await observe(redirect, { kind: "CREATE_REDIRECT" });
-  // Interpret a JSON resource only when a 201 response identifies that project
+  // Interpret a JSON resource only when the response identifies the project
   // via a project URL and the body identifies the submitted project by name.
   const id = numericId(body?.id);
   const operatorId = numericId(body?.operatorId);
-  if (response.status() === 201 && (location || redirect) && id && operatorId &&
+  if (response.ok() && (location || redirect) && id && operatorId &&
       typeof body.name === "string" && normalized(body.name) === normalized(name)) {
-    await observe(projectTarget(origin, id), { kind: "CREATE_RESPONSE", operatorId, created: true });
+    await observe(projectTarget(origin, id), { kind: "CREATE_RESPONSE", operatorId, created: response.status() === 201 });
   }
 }
 

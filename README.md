@@ -156,9 +156,9 @@ checkpoints. Keep this directory between runs. A second runner using that
 directory stops while the first holds the database lock. A project submit
 gets a checkpoint before the click. When a project response exposes its
 library URL, the mapper records the ID before reopening the catalogue.
-It verifies ownership using a matching resource in an HTTP 201 response,
-explicit owner IDs on saved project options, or an owner link on the saved
-project. The catalogue name and ID establish existence. A reviewed mapping
+It verifies ownership using a matching resource paired with its library URL
+in a successful response, explicit owner IDs on saved project options, or an
+owner link on the saved project. The catalogue name and ID establish existence. A reviewed mapping
 can confirm an association when FundPilot exposes no owner. The operator
 control in the creation form is excluded from verification.
 
