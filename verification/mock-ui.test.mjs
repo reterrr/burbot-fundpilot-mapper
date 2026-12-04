@@ -189,6 +189,31 @@ test("plan, apply, verify and repeated apply through the recorded form controls"
   assert.equal(app.state.writes.length, writes);
 });
 
+test("reconcile follows the first-version modal without creating a FundPilot version", {
+  timeout: 100_000,
+}, async (t) => {
+  const app = await fixture(t);
+  const batch = await input();
+  const [round, operator, project] = batch.objects;
+  const operatorId = "61";
+  const projectId = "62";
+  const recruitmentId = "279";
+  app.state.firstVersionModal = true;
+  app.state.operators.push({ id: operatorId, name: operator.data.name, website: operator.data.website,
+    email: operator.contacts[0].value, phone: operator.contacts[1].value });
+  app.state.projects.push({ id: projectId, name: project.data.name, operatorId });
+  app.state.rounds.push({ id: recruitmentId, operatorId, name: round.data.external_number,
+    official: round.data.source_number, values: { programId: projectId },
+    files: [], docs: [], variants: [], geo: { OBEJMUJE: [], WYKLUCZA: [] } });
+  await app.put(batch);
+  const result = await app.run("reconcile");
+  const existing = result.reconciliation.find((row) => row.entityType === "RECRUITMENT");
+  assert.equal(existing.status, "EXISTS", JSON.stringify(existing));
+  assert.equal(existing.target.id, recruitmentId);
+  assert.equal(app.state.firstVersionOpens, 1, "the first-version button must open its editor");
+  assert.equal(app.state.writes.length, 0, "discovery must never submit a new version");
+});
+
 test("reuses exact existing scoped entities and rejects namesake or failed discoveries", { timeout: 150_000 }, async (t) => {
   const app = await fixture(t);
   const batch = await input();
