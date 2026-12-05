@@ -9,9 +9,10 @@ import { migrate, writeReports } from "./migration/run.mjs";
 import { Files, MiB } from "./migration/files.mjs";
 import { FirefoxFiles } from "./migration/firefox-files.mjs";
 import { loadRegistry } from "./migration/registry.mjs";
+import { readMapFile } from "./migration/identity-map.mjs";
 import { readProjectMap } from "./migration/project-recovery.mjs";
 import { formatMigrationReview } from "./migration/review-links.mjs";
-import { diagnostic, MigrationError, webUrl } from "./migration/support.mjs";
+import { diagnostic, MigrationError, webUrl, writePrivate } from "./migration/support.mjs";
 
 const usage = `Usage: npm start -- [--input PATH] [--mode plan|reconcile|apply|verify|resume]
        npm start -- --inspect-project-owner ID [--headed] [--verbose] [--out DIR]
@@ -30,6 +31,8 @@ The default mode is plan. A single supported export in the input directory is se
   --namespace NAME     Identity namespace, default workspace
   --operator-map PATH  JSON object of Portable operator keys to confirmed FundPilot ID strings
   --project-map PATH   JSON array of explicitly confirmed project and main-operator associations (read-only modes)
+  --map-file PATH      Burbot–FundPilot identity map for verified reuse and enrichment
+  --map-output PATH    Updated map path (default map-file.updated.json in --out)
   --funding-rate-policy strict|maximum-conditional  Default strict; highest source rate with conditional note
   --inspect-project-owner ID  Inspect one saved project with a read-only session
   --inspect-recruitments  Diagnose recruitment listing without migration
@@ -169,6 +172,8 @@ async function main() {
       namespace: { type: "string", default: "workspace" },
       "operator-map": { type: "string" },
       "project-map": { type: "string" },
+      "map-file": { type: "string" },
+      "map-output": { type: "string" },
       "funding-rate-policy": { type: "string", default: "strict" },
       "inspect-project-owner": { type: "string" },
       "inspect-recruitments": { type: "boolean" },
@@ -199,6 +204,9 @@ async function main() {
   if (options["inspect-project-owner"] !== undefined)
     return runProjectInspection(options, target.origin, output, progress);
   const readOnly = ["plan", "reconcile", "verify"].includes(options.mode);
+  if (options["map-output"] !== undefined && !options["map-file"]) {
+    throw new MigrationError("INVALID_MAP_OUTPUT", "Use --map-output with --map-file.");
+  }
   if (!readOnly && options["project-map"] !== undefined) {
     throw new MigrationError("INVALID_PROJECT_MAP", "Confirm project mappings in a read-only run before resuming.");
   }
@@ -224,6 +232,19 @@ async function main() {
   if (recovered.length) authorizeWrite({ objects: recovered }, input.path, target, readOnly, options["confirm-production"]);
   const model = normalizePortable(input.document, { file: input.path, fingerprint: input.fingerprint, recovered, issues });
   const { plan } = buildPlan(model);
+  const mapPath = options["map-file"];
+  const mapFile = mapPath === undefined ? undefined : await readMapFile(mapPath, {
+    origin: target.origin, namespace: options.namespace, plan, sourceFingerprint: input.fingerprint,
+  });
+  const mapOutput = mapFile && resolve(options["map-output"] ?? join(output, "map-file.updated.json"));
+  if (mapOutput) {
+    const resolvePath = (path) => realpath(path).catch(() => resolve(path));
+    const destination = await resolvePath(mapOutput);
+    const inputs = await Promise.all([input.path, mapPath, options.auth].map(resolvePath));
+    if (inputs.includes(destination) || inputs.includes(mapOutput)) {
+      throw new MigrationError("MAP_OUTPUT_OVERLAP", "Choose an updated map path separate from the input map, export and session file.");
+    }
+  }
   let browser;
   let registry;
   let reports;
@@ -235,11 +256,17 @@ async function main() {
         readOnly, browserOptions: { headless: !options.headed }, onProgress: progress });
     }
     catch (error) { connectionProblem = diagnostic(error, "The FundPilot connection could not be opened."); }
+    const offline = mapFile ? connectionProblem : undefined;
     const remote = browser?.remote ?? { lookup: async () => ({ status: "LOOKUP_FAILED", problem: connectionProblem }) };
     reports = await migrate({ plan, remote, registry, mode: options.mode, files, uploadLimit,
-      operatorMap, projectMap, fundingRatePolicy: options["funding-rate-policy"],
+      operatorMap, projectMap, mapFile, offline, fundingRatePolicy: options["funding-rate-policy"],
       baseUrl: target.origin, onProgress: progress });
-    if (connectionProblem) reports["summary.json"].error = connectionProblem;
+    if (connectionProblem && !(offline && options.mode === "plan")) reports["summary.json"].error = connectionProblem;
+    if (mapOutput) {
+      const updated = reports["map-file.updated.json"];
+      delete reports["map-file.updated.json"];
+      await writePrivate(mapOutput, JSON.stringify(updated, null, 2) + "\n");
+    }
     await writeReports(output, reports);
     progress({ phase: "migration", action: "REPORTS_WRITTEN" });
   } catch (error) {
@@ -257,7 +284,7 @@ async function main() {
     try { await Promise.all([browser?.close(), firefox.close()]); } finally { registry?.close(); }
   }
   const { counts, verified, operations, totalBurbotEntities, fileFailures, fileCounts, entities,
-    mappingCounts, reviewCounts, reviewDetails, projectReconciliation, writeBlocker } = reports["summary.json"];
+    mappingCounts, reviewCounts, reviewDetails, projectReconciliation, writeBlocker, mapFile: mapSummary } = reports["summary.json"];
   const printableInput = basename(input.path).replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
   console.log("BURBOT → FUNDPILOT MIGRATION\n");
   console.log(`Input ${printableInput} | ${options.mode} | ${totalBurbotEntities} objects | ${operations} operations`);
@@ -267,6 +294,16 @@ async function main() {
     ` | Geography ${reviewCounts.geography} | Documents ${reviewCounts.documents}`);
   console.log(`Proposed financing rates ${reviewDetails.representativeRates} | Confirmed TERYT areas ${reviewDetails.confirmedTerytAreas}` +
     ` | Geography scopes retained ${reviewDetails.unsupportedGeographyScopes}`);
+  if (mapSummary) {
+    if (mapSummary.offline) console.log("Offline | Map entries still require live verification.");
+    if (mapSummary.sourceChanged) console.log("The export differs from the original map snapshot. Current references were checked.");
+    for (const [label, { mapped, createIfMissing }] of Object.entries(mapSummary.seed)) {
+      console.log(`Input map ${label}  Mapped ${mapped} | Create if missing ${createIfMissing}`);
+    }
+    console.log(`Map results  Reused ${mapSummary.reused} | Updated ${mapSummary.updated} | Created ${mapSummary.created}` +
+      ` | Stale ${mapSummary.staleMappings} | Pending ${mapSummary.pendingWrites}`);
+    console.log("Updated identity map  " + mapOutput);
+  }
   for (const [status, count] of Object.entries(counts)) if (count) console.log(status + " " + count);
   for (const [type, label] of [["OPERATOR", "Operators"], ["OPERATOR_PROJECT", "Projects"], ["RECRUITMENT", "Recruitments"]]) {
     const group = entities[type] ?? {};
@@ -296,8 +333,9 @@ async function main() {
   const mapUnresolved = projectMap.size && [...projectMap].some(([key, { targetProjectId }]) =>
     !reports["reconciliation.json"].some((row) => row.sourceObjectId === key && row.projectVerification?.ownershipConfirmed &&
       row.target?.id === targetProjectId));
-  if (connectionProblem) process.exitCode = 1;
-  else if (writeBlocker || mapUnresolved || counts.FAILED || (options.mode !== "plan" && pendingWrites.length) ||
+  if (connectionProblem && !(options.mode === "plan" && mapSummary?.offline)) process.exitCode = 1;
+  else if (writeBlocker || mapUnresolved || counts.FAILED ||
+      (options.mode !== "plan" && (pendingWrites.length || mapSummary?.pendingWrites || mapSummary?.conflicts)) ||
       options.mode === "verify" && (counts.BLOCKED || counts.AMBIGUOUS || counts.UPDATE_AVAILABLE)) {
     process.exitCode = 2;
   }

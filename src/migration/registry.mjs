@@ -51,11 +51,19 @@ export async function loadRegistry(directory, namespace) {
   const link = database.prepare("INSERT OR IGNORE INTO aliases(namespace,source_key,mapping_id) VALUES(?,?,?)");
   const otherTargets = database.prepare(`
     SELECT id FROM mappings WHERE namespace=? AND json_extract(record,'$.target.id')=?
-        AND json_extract(record,'$.entityType')=? AND (?='OPERATOR_PROJECT' OR json_extract(record,'$.target.scope') IS ?)
+        AND json_extract(record,'$.entityType')=?
+        AND (? IN ('OPERATOR_PROJECT','RECRUITMENT','OPERATOR') OR json_extract(record,'$.target.scope') IS ?)
+  `);
+  const otherRows = database.prepare(`
+    SELECT id FROM mappings WHERE namespace=? AND json_extract(record,'$.entityType')=?
+      AND json_extract(record,'$.target.scope')=? AND json_extract(record,'$.target.rowFingerprint')=?
   `);
   const pendingProjects = database.prepare(`
     SELECT record FROM mappings WHERE namespace=? AND json_extract(record,'$.entityType')='OPERATOR_PROJECT'
       AND json_type(record,'$.pending')='object' ORDER BY id
+  `);
+  const pendingWriteCount = database.prepare(`
+    SELECT count(*) AS total FROM mappings WHERE namespace=? AND json_type(record,'$.pending')='object'
   `);
   const fileTargets = database.prepare(`
     SELECT DISTINCT json_extract(record,'$.verifiedFileTargetId') AS target FROM mappings WHERE namespace=?
@@ -74,13 +82,17 @@ export async function loadRegistry(directory, namespace) {
     pendingProjects() {
       return pendingProjects.all(namespace).map(({ record }) => JSON.parse(record));
     },
+    pendingWriteCount() {
+      return pendingWriteCount.get(namespace).total;
+    },
     verifiedFileIds(digest) {
       return fileTargets.all(namespace, digest).map(({ target }) => target).filter(Boolean);
     },
     targetClaimed(target, type, record) {
       if (!target || type === "PHYSICAL_FILE") return false;
       return otherTargets.all(namespace, target.id, type, type, target.scope ?? null)
-        .some(({ id }) => id !== record?.id);
+        .some(({ id }) => id !== record?.id) || Boolean(target.rowFingerprint &&
+        otherRows.all(namespace, type, target.scope, target.rowFingerprint).some(({ id }) => id !== record?.id));
     },
     save(keys, record) {
       const { id, ...data } = record;

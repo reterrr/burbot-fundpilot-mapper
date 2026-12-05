@@ -208,6 +208,77 @@ This is read-only and does not open the migration registry. The report
 error type, or the number of records enumerated. Raw Playwright
 exception messages, credentials, and server response bodies are not saved.
 
+### Map-file migration and enrichment
+
+`--map-file PATH` accepts a schema version 1
+`burbot-fundpilot-identity-map` in all five migration modes. The map binds
+Portable source keys in `entities.operators`, `entities.projects`, and
+`entities.recruitments` to candidate FundPilot IDs. It declares the origin,
+namespace and original Portable digest, and retains its catalogue snapshot
+and review conflicts. A row with `targetId: null` is eligible for creation
+after lookup. Keep authentication in `.auth/fundpilot.json`.
+
+The mapper checks a candidate's current record, identity and relationships.
+A saved SQLite binding or uncertain write takes precedence. A conflicting
+unresolved map binding blocks that identity and its dependents. An explicit
+`--operator-map` or reviewed `--project-map` takes precedence over a
+snapshot hint, subject to existing registry and owner checks. Importing a
+new Portable revision keeps the original snapshot provenance and checks
+all mapped source keys and relationships against the current export.
+
+Duplicate tolerance allows a new correctly owned record after a complete
+lookup leaves no safe match. A stale or wrong-owner hint appears in
+`map-reconciliation.json`. A recruitment can be linked to its verified
+project when the saved project link is empty and the editor can save a
+draft. A populated link to a different project remains protected. SQLite
+checkpoints protect against duplicate creates and uploads after an
+interrupted run. Keep the same registry and namespace for every retry.
+
+Map-file writes use verified existing editors to update source-provided
+values and to add or update scoped funding, geography and documents.
+Omitted source values and unrelated target rows are preserved. The planned
+project-to-recruitment inheritance and financing policy still apply.
+The recorded project library exposes project creation and selection. Direct
+edits to an existing project title are reported as an unsupported update.
+Fields and rows unavailable through a supported draft editor are reported
+in `issues.json` and `mapping-losses.json`.
+
+Place the map and Portable export in `imports/`. Use the original
+`migration-data/` directory and the authenticated session for reconciliation.
+An offline plan shows the input map and planned actions with zero live
+verifications.
+
+```sh
+portable_path='/input/burbot-portable-2026-12-04T16-35-45-142Z-docx-fixed(2).json'
+docker compose build
+docker compose run --rm mapper --mode plan --input "$portable_path" --map-file /input/map-file.json
+docker compose run --rm mapper --mode reconcile --input "$portable_path" --map-file /input/map-file.json
+```
+
+Review the stale mappings, pending checkpoints, and draft eligibility.
+Once production writes are authorized, apply the reviewed migration and
+verify the results.
+
+```sh
+docker compose run --rm mapper --mode apply --confirm-production \
+  --input "$portable_path" --map-file /input/map-file.json
+docker compose run --rm mapper --mode verify \
+  --input "$portable_path" --map-file /input/map-file.json
+```
+
+Use `resume` with the same input, map, and registry to finish an interrupted
+write run. Compose mounts `/input` read-only. The mapper atomically exports
+`/output/map-file.updated.json` by default. Use `--map-output PATH` to
+select a separate path on a writable mount. Only current verified target
+IDs are learned. Child rows without a stable target ID retain a logical
+reference. To adopt a reviewed export from the host, back up your existing
+map first.
+
+```sh
+cp -p imports/map-file.json imports/map-file.before-update.json &&
+cp migration-output/map-file.updated.json imports/map-file.json
+```
+
 ### Apply, verify and resume
 
 For an interrupted production migration, complete [production project reconciliation](#production-project-reconciliation)

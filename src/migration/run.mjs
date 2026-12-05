@@ -1,11 +1,13 @@
 import { join } from "node:path";
 import { aliasesFor, mapOperation, scopedDuplicateKey } from "./mapping.mjs";
+import { entityGroups, exportMapFile, targetId } from "./identity-map.mjs";
 import { pendingProjectReview, projectMapReview, projectOperatorKey, projectReview, projectWasCreated } from "./project-recovery.mjs";
 import { diagnostic, fingerprint, MigrationError, webUrl, writePrivate } from "./support.mjs";
 
 const supported = new Set(["plan", "reconcile", "apply", "resume", "verify"]);
 const topLevel = new Set(["OPERATOR", "OPERATOR_PROJECT", "RECRUITMENT"]);
 const outcomes = new Set(["FOUND_EXACT", "NOT_FOUND", "AMBIGUOUS", "LOOKUP_FAILED"]);
+const unverifiedParents = new Set(["AMBIGUOUS", "BLOCKED", "FAILED", "OFFLINE", "SKIPPED"]);
 const now = () => new Date().toISOString();
 const issue = (code, message, fields) => ({ code, message, ...(fields?.length && { fields }) });
 
@@ -22,10 +24,14 @@ function semanticInput(operation, fields, artifact) {
 }
 
 function parentContext(operation, attempts, operations) {
-  const deps = operation.dependencies.map((id) => ({
-    ...attempts.get(id), operation: operations.get(id), id,
-    ...(attempts.get(id)?.status === "UPDATE_AVAILABLE" && !attempts.get(id)?.verifiedParent && { target: undefined }),
-  }));
+  const deps = operation.dependencies.map((id) => {
+    const prior = attempts.get(id);
+    return {
+      ...prior, operation: operations.get(id), id,
+      ...(unverifiedParents.has(prior?.status) ||
+        prior?.status === "UPDATE_AVAILABLE" && !prior.verifiedParent ? { target: undefined } : {}),
+    };
+  });
   const ofType = (...types) => deps.find(({ operation }) => types.includes(operation.entityType));
   const round = ofType("RECRUITMENT", "RECRUITMENT_CONDITIONS");
   const project = ofType("OPERATOR_PROJECT");
@@ -61,9 +67,10 @@ function aliases(op, context) {
 }
 
 export async function migrate({ plan, remote, registry, files, mode, uploadLimit = Infinity, operatorMap = new Map(),
-  projectMap = new Map(), fundingRatePolicy = "strict", baseUrl, onProgress = () => {} }) {
+  projectMap = new Map(), mapFile, offline, fundingRatePolicy = "strict", baseUrl, onProgress = () => {} }) {
   if (!supported.has(mode)) throw new MigrationError("INVALID_MODE", "Choose plan, reconcile, apply, resume or verify.");
   const apply = mode === "apply" || mode === "resume";
+  const mapMode = Boolean(mapFile);
   const projectKeys = new Set(plan.operations.filter(({ entityType }) => entityType === "OPERATOR_PROJECT")
     .map(({ sourceObjectId }) => sourceObjectId));
   if (projectMap.size && (apply || [...projectMap.keys()].some((key) => !projectKeys.has(key)))) {
@@ -75,6 +82,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     [operation.id, mapOperation(operation, operationIndex, { fundingRatePolicy })]));
   const duplicates = new Map();
   for (const operation of plan.operations) {
+    if (mapMode && topLevel.has(operation.entityType)) continue;
     const key = scopedDuplicateKey(operation, mappings.get(operation.id).fields);
     if (!key) continue;
     const token = fingerprint(key);
@@ -90,7 +98,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   const artifacts = new Map();
   const preflight = new Map();
   const execution = new Map();
-  const fileOperations = plan.operations.filter(({ entityType }) => entityType === "PHYSICAL_FILE");
+  const fileOperations = offline ? [] : plan.operations.filter(({ entityType }) => entityType === "PHYSICAL_FILE");
   let nextFile = 0;
   await Promise.all(Array.from({ length: Math.min(2, fileOperations.length) }, async () => {
     while (nextFile < fileOperations.length) {
@@ -121,6 +129,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
   async function process(operation, attempts, write) {
     const { id, entityType, payload: source } = operation;
     const isProject = entityType === "OPERATOR_PROJECT";
+    const isFoundation = topLevel.has(entityType);
+    const hints = mapFile?.bindings(operation) ?? [];
+    const mapBinding = hints.find(({ targetId }) => targetId) ?? hints[0];
     const projectOverride = isProject ? projectMap.get(operation.sourceObjectId) : undefined;
     const identityOnly = entityType === "OPERATOR" ? source.sourceObjectIds.every((key) => recoveredKeys.has(key)) :
       entityType === "OPERATOR_PROJECT" && recoveredKeys.has(operation.sourceObjectId);
@@ -137,7 +148,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     let confirmedOperatorOverride;
     let confirmedProjectOverride;
     let recruitmentReadiness;
+    let replacedMapTarget;
     const runtimeLosses = [];
+    const warnings = [];
 
     function verifiedFile(target) {
       return asset && { verifiedFileDigest: asset.sha256, verifiedFileTargetId: target.id };
@@ -154,6 +167,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         ...(source.conditionOrigins && { conditionOrigins: source.conditionOrigins }),
         ...(confirmedOperatorOverride && { operatorOverride: confirmedOperatorOverride }),
         ...(confirmedProjectOverride && { projectConfirmation: confirmedProjectOverride }),
+        ...(replacedMapTarget && { supersededMapTarget: replacedMapTarget }),
         inputFingerprint: plan.source.fingerprint,
         latestFingerprint: input ?? entry?.latestFingerprint ?? null,
         status,
@@ -176,7 +190,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       entry = registry.save(keys, next);
     };
     const done = (status, { problems = [], target, differences, fileStatus = asset ? "READY" : undefined,
-      verifiedParent = false } = {}) => {
+      verifiedParent = false, identityVerified = false } = {}) => {
       const losses = [...unsupported, ...runtimeLosses, ...(actual?.unsupported ?? [])];
       const requiredLoss = ["AMBIGUOUS", "BLOCKED", "FAILED"].includes(status) &&
         !(conversion.rule === "REPRESENTATIVE_RATE_PROPOSAL" &&
@@ -191,12 +205,16 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         lookup: actual && { status: actual.status, candidates: actual.candidates },
         ...(isProject && { projectVerification: entry?.projectVerification }),
         ...(recruitmentReadiness && { recruitmentReadiness }),
+        ...(mapMode && { identityVerified, warnings,
+          ...(mapBinding && { mapBinding: { sourceKey: mapBinding.sourceKey, targetId: mapBinding.targetId,
+            action: mapBinding.action, verification: mapBinding.verification } }) }),
         fieldDifferences: differences, problems, unsupported: losses, fileStatus,
         mappingCompleteness, conversion, targetFields: request?.payload ?? fields,
         ...(entityType === "PHYSICAL_FILE" && { file: { name: source.name, originalUrl: source.url,
           ...(asset && { sha256: asset.sha256, bytes: asset.bytes, via: asset.via, cached: Boolean(asset.cached) }) } }), wrote,
       };
     };
+    const permittedDetails = context.owner?.owned === true || mapMode && context.owner?.mapVerified === true;
     const projectProblem = (problem, status = "AMBIGUOUS") => {
       record(status, { error: problem });
       return done(status, { problems: [problem] });
@@ -223,6 +241,10 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       return done("BLOCKED", { problems: [problem], fileStatus: "UPLOAD_LIMIT" });
     };
     try {
+      if (offline) {
+        const problems = [...operation.blockingConflicts, ...blocking];
+        return done(problems.length ? "BLOCKED" : skipped ? "SKIPPED" : "OFFLINE", { problems });
+      }
       entry = registry.get(keys);
       if (entityType === "OPERATOR") {
         const overrides = new Set(source.sourceObjectIds.map((key) => operatorMap.get(key)).filter(Boolean));
@@ -239,6 +261,17 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         }
       }
       const local = [...operation.blockingConflicts, ...blocking];
+      if (mapMode && isFoundation) {
+        const manualId = operatorOverride ?? projectOverride?.targetProjectId;
+        const suggested = hints.filter(({ targetId }) => targetId && targetId !== entry?.supersededMapTarget);
+        const ids = new Set(suggested.map(({ targetId }) => targetId));
+        if (ids.size > 1 || entry?.target?.id && suggested.some(({ targetId }) => targetId !== entry.target.id)) {
+          local.push(issue("MAP_REGISTRY_CONFLICT", "The map disagrees with a saved target or contains conflicting aliases."));
+        }
+        if (manualId && mapBinding?.targetId && manualId !== mapBinding.targetId) {
+          warnings.push(issue("MAP_OVERRIDE_SELECTED", "An explicit identity override takes precedence over the map hint."));
+        }
+      }
       if (local.some(({ code }) => code === "RECRUITMENT_PROJECT_SCOPE_MISMATCH")) {
         recruitmentReadiness = "BLOCKED_OWNERSHIP_MISMATCH";
       }
@@ -313,6 +346,8 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         }),
       };
       request = { operation, payload, context, asset, optional, runtimeLosses, operatorOverride, projectOverride,
+        mapMode, mapBinding, childBinding: mapFile?.child(operation),
+        targetClaimed: (target) => registry.targetClaimed(target, entityType, entry),
         verifiedFileIds: asset ? registry.verifiedFileIds?.(asset.sha256) ?? [] : [],
         otherProjectMapped: (target) => registry.targetClaimed(target, "OPERATOR_PROJECT", entry),
       };
@@ -322,12 +357,16 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         return result;
       };
       actual = await recover();
+      warnings.push(...(actual.warnings ?? []));
+      if (mapMode && isFoundation && mapBinding?.targetId && !entry?.target?.id &&
+          (actual.warnings?.some(({ code }) => code === "STALE_MAP_TARGET") ||
+            actual.target?.id && actual.target.id !== mapBinding.targetId)) replacedMapTarget = mapBinding.targetId;
       const recoveredParent = entityType === "RECRUITMENT" &&
         context.parents.some(({ projectVerification }) => projectVerification?.recovered);
 
       async function mutate(lookup) {
-        const isFoundation = topLevel.has(entityType);
-        const permitted = isFoundation || context.owner?.owned === true;
+        const updating = mapMode && lookup.status === "FOUND_EXACT";
+        const permitted = isFoundation || permittedDetails;
         if (!permitted || lookup.canWrite === false) {
           const problem = issue(lookup.reason ?? "EXISTING_RECORD_REVIEW",
             permitted ? "The recorded FundPilot UI cannot safely make this change." :
@@ -341,7 +380,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           before: () => {
             wrote = true;
             record(isProject ? "CREATE_ATTEMPTED" : "NEW", {
-              pending: entry?.pending ?? { fingerprint: input, startedAt: now() },
+              pending: entry?.pending ?? { fingerprint: input, startedAt: now(),
+                ...(mapMode && { kind: updating ? "UPDATE" : "CREATE", existingIds: lookup.existingIds }) },
+              ...(updating && { target: lookup.target }),
               ...(isProject && { projectWrite: { targetOperatorId: context.operator.id,
                 sourceOperatorKey: projectOperatorKey(operation), evidence: [] } }),
             });
@@ -362,18 +403,28 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         });
         actual = await recover();
         if (isProject && actual.status !== "FOUND_EXACT") return unverifiedProject();
-        if (actual.status !== "FOUND_EXACT" || actual.differences?.length ||
+        const unverifiedDifferences = (actual.differences ?? [])
+          .filter((field) => field === "projectId" || !actual.unsupportedUpdate?.includes(field));
+        if (actual.status !== "FOUND_EXACT" || unverifiedDifferences.length ||
+            updating && actual.target?.id !== lookup.target.id ||
             registry.targetClaimed(actual.target, entityType, entry)) {
           if (isProject) return projectProblem(issue("PROJECT_IDENTITY_UNCONFIRMED",
             "The saved project could not be uniquely matched to this Burbot project."));
           throw new MigrationError("WRITE_UNCONFIRMED", "The draft write could not be verified after reopening FundPilot.");
         }
-        const created = !isProject || projectWasCreated(entry, actual.target);
-        const status = created ? "CREATED" : "EXISTS";
-        const target = { ...actual.target, owned: created && (isFoundation || context.owner?.owned === true) };
-        record(status, { target, pending: null, baselineFingerprint: input, ...(created && { lastAppliedFingerprint: input }),
+        if (actual.unsupportedUpdate?.length) {
+          runtimeLosses.push(issue("UNSUPPORTED_EXISTING_UPDATE", "The saved editor did not expose these updates after reopening.",
+            actual.unsupportedUpdate));
+        }
+        const observedNewProject = mapMode && lookup.existingIds && !lookup.existingIds.includes(actual.target.id);
+        const created = !updating && (!isProject || projectWasCreated(entry, actual.target) || observedNewProject);
+        const status = updating ? "UPDATED" : created ? "CREATED" : "EXISTS";
+        const target = { ...actual.target, owned: updating ? entry.target?.owned === true :
+          created && (isFoundation || context.owner?.owned === true), ...(mapMode && { mapVerified: true }) };
+        record(status, { target, pending: null, baselineFingerprint: input,
+          ...(created || updating ? { lastAppliedFingerprint: input } : {}),
           lastVerifiedAt: now(), ...verifiedFile(target) });
-        return done(status, { target, fileStatus: asset ? "UPLOADED_OR_REUSED" : undefined });
+        return done(status, { target, identityVerified: true, fileStatus: asset ? "UPLOADED_OR_REUSED" : undefined });
       }
 
       if (actual.status === "FOUND_EXACT") {
@@ -382,8 +433,14 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           owned: entry?.target?.owned === true || (isProject ? createdProject :
             Boolean(entry?.pending && (entry.target?.id === actual.target?.id || actual.recoveredByPending))
             || (!topLevel.has(entityType) && context.owner?.owned === true)),
+          ...(mapMode && { mapVerified: true }),
         };
-        if ((entry?.target?.id && (entry.target.id !== target.id || entry.target.scope !== target.scope)) ||
+        const replacingFile = mapMode && entityType === "PHYSICAL_FILE" && asset &&
+          entry?.verifiedFileDigest && entry.verifiedFileDigest !== asset.sha256;
+        const stableChildId = mapMode && !isFoundation && entry?.target?.id?.startsWith("ui:") &&
+          targetId(target.id) && entry.target.scope === target.scope;
+        if ((entry?.target?.id && (entry.target.id !== target.id || entry.target.scope !== target.scope) &&
+            !replacingFile && !stableChildId) ||
             registry.targetClaimed(target, entityType, entry)) {
           const problem = issue("TARGET_ALREADY_CLAIMED", "The target record is mapped to a different source identity.");
           record("AMBIGUOUS", { error: problem });
@@ -401,7 +458,19 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
         if (recoveredParent && actual.canContinue && target.owned && !changedInput) {
           recruitmentReadiness = "READY_AFTER_PARENT_RECOVERY";
         }
-        if (changedInput || differences.length) {
+        if (mapMode && differences.length) {
+          const unsupportedFields = actual.unsupportedUpdate ?? (actual.canUpdate === false ? differences : []);
+          const remaining = differences.filter((field) => !unsupportedFields.includes(field));
+          if (unsupportedFields.length) runtimeLosses.push(issue("UNSUPPORTED_EXISTING_UPDATE",
+            "The saved editor does not support these updates.", unsupportedFields));
+          if (write && remaining.length && actual.canUpdate !== false) return await mutate({ ...actual, target });
+          if (!remaining.length && !differences.includes("projectId")) {
+            record("EXISTS", { target, ...recoveredProject, pending: null, lastVerifiedAt: now(),
+              baselineFingerprint: entry?.baselineFingerprint ?? input, ...verifiedFile(target) });
+            return done("EXISTS", { target, identityVerified: true, differences });
+          }
+        }
+        if (!mapMode && changedInput || differences.length) {
           // A new draft may need its project link completed after interruption.
           if (write && !changedInput && actual.canContinue && target.owned) return await mutate(actual);
           const problem = issue(changedInput ? "SOURCE_CHANGED" : "TARGET_DIFFERS",
@@ -411,16 +480,17 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
             baselineFingerprint: entry?.baselineFingerprint ?? input });
           const verifiedParent = (topLevel.has(entityType) || entityType === "RECRUITMENT_CONDITIONS") &&
             !differences.includes("projectId") && !actual.canContinue;
-          return done("UPDATE_AVAILABLE", { target, differences, problems: [problem], verifiedParent });
+          return done("UPDATE_AVAILABLE", { target, differences, problems: [problem], verifiedParent,
+            identityVerified: mapMode && !differences.includes("projectId") && isFoundation });
         }
         const pending = entry?.pending?.fingerprint === input;
         const status = mode === "verify" ? "VERIFIED" : recoveredProject ? (createdProject ? "CREATED" : "EXISTS") :
-          pending ? "CREATED" : entry?.target ? "UNCHANGED" : "EXISTS";
+          pending ? (entry.pending.kind === "UPDATE" ? "UPDATED" : "CREATED") : entry?.target ? "UNCHANGED" : "EXISTS";
         record(status, { target, ...recoveredProject, lastVerifiedAt: now(), pending: null,
           baselineFingerprint: identityOnly ? entry?.baselineFingerprint ?? input : input,
           ...(pending && target.owned && { lastAppliedFingerprint: input }), ...verifiedFile(target),
         });
-        return done(status, { target, fileStatus: asset ? "CONFIRMED" : undefined });
+        return done(status, { target, identityVerified: true, fileStatus: asset ? "CONFIRMED" : undefined });
       }
       if (isProject && (actual.status !== "NOT_FOUND" || entry?.pending || entry?.target)) return unverifiedProject();
       if (actual.status === "AMBIGUOUS" || actual.status === "LOOKUP_FAILED") {
@@ -431,7 +501,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       }
 
       // Any recorded target or uncertain submit must be reconciled before another write.
-      if (entry?.target || entry?.pending) {
+      if (entry?.pending || entry?.target && !(mapMode && actual.additive)) {
         const problem = issue("RECORDED_TARGET_MISSING", "The recorded target or prior write is unconfirmed. Review this identity before retrying.");
         record("BLOCKED", { error: problem });
         return done("BLOCKED", { problems: [problem] });
@@ -450,7 +520,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       }
       if (recoveredParent) recruitmentReadiness = "READY_AFTER_PARENT_RECOVERY";
       if (write) return await mutate(actual);
-      if (!topLevel.has(entityType) && context.owner?.owned !== true) {
+      if (!isFoundation && !permittedDetails) {
         const problem = issue("EXISTING_RECORD_REVIEW",
           "The missing detail belongs to an existing record. Review it in FundPilot before changing the draft.");
         record("BLOCKED", { error: problem });
@@ -485,9 +555,9 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       code: result.problems?.[0]?.code });
   }
   const pendingProjects = registry.pendingProjects();
-  const writeBlocker = apply && pendingProjects.length ? issue("PROJECT_RECONCILIATION_REQUIRED",
+  const writeBlocker = apply && !mapMode && pendingProjects.length ? issue("PROJECT_RECONCILIATION_REQUIRED",
     "Reconcile pending project writes before continuing the migration.") : undefined;
-  if (apply && !writeBlocker) {
+  if (apply && !writeBlocker && !offline) {
     remote.beginWrites?.();
     for (let index = 0; index < plan.operations.length; index++) {
       const operation = plan.operations[index];
@@ -501,7 +571,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
           const parent = execution.get(id);
           return parent?.target && (parent.status !== "UPDATE_AVAILABLE" || parent.verifiedParent);
         }));
-      if (["EXISTS", "UNCHANGED", "CREATED"].includes(review.status) ||
+      if (["EXISTS", "UNCHANGED", "CREATED", "UPDATED"].includes(review.status) ||
           ["FAILED", "AMBIGUOUS", "BLOCKED", "SKIPPED"].includes(review.status) && !newlyResolved) {
         execution.set(operation.id, review);
       } else {
@@ -513,7 +583,7 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     }
   }
   const results = [...(execution.size ? execution : preflight).values()];
-  const counts = Object.fromEntries(["NEW", "EXISTS", "CREATED", "UNCHANGED", "UPDATE_AVAILABLE",
+  const counts = Object.fromEntries(["NEW", "EXISTS", "CREATED", "UPDATED", "UNCHANGED", "UPDATE_AVAILABLE", "OFFLINE",
     "AMBIGUOUS", "BLOCKED", "WAITING", "FAILED", "VERIFIED", "SKIPPED"].map((status) =>
     [status, results.filter((result) => result.status === status).length]));
   const usedServices = new Set(plan.operations.filter(({ entityType }) => entityType === "FUNDING_VARIANT")
@@ -560,12 +630,28 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
     if (Object.hasOwn(fileCounts, result.file?.via)) fileCounts[result.file.via]++;
     if (["UNAVAILABLE", "UNCONFIRMED", "UPLOAD_LIMIT"].includes(result.fileStatus)) fileIssues.push(result);
   }
+  const mapSummary = mapMode ? {
+    seed: mapFile.seed, sourceChanged: mapFile.sourceChanged, ...(offline && { offline }),
+    reused: results.filter((row) => entityGroups[row.entityType] && row.identityVerified && row.status !== "CREATED").length,
+    updated: counts.UPDATED, created: counts.CREATED, unchanged: counts.UNCHANGED,
+    ambiguousButCreated: results.filter((row) => row.status === "CREATED" &&
+      row.warnings.some(({ code }) => code === "POSSIBLE_DUPLICATE")).length,
+    staleMappings: results.filter((row) => row.warnings.some(({ code }) => code === "STALE_MAP_TARGET")).length,
+    verifiedIds: results.filter((row) => row.identityVerified && /^[1-9]\d{0,19}$/u.test(row.target?.id)).length,
+    pendingWrites: registry.pendingWriteCount?.() ?? projectReconciliation.pendingWrites.length,
+    conflicts: results.filter((row) => row.problems.some(({ code }) =>
+      ["MAP_REGISTRY_CONFLICT", "MAP_RECORDED_TARGET_INCOMPATIBLE"].includes(code))).length,
+    unsupportedUpdates: results.reduce((sum, row) => sum + row.unsupported.filter(({ code }) =>
+      code === "UNSUPPORTED_EXISTING_UPDATE").reduce((n, item) => n + (item.fields?.length ?? 1), 0), 0),
+    failures: counts.FAILED,
+  } : undefined;
+  const needsReview = (row) => row.problems.length || row.unsupported.length || row.warnings?.length;
   const summary = {
     version: 1, mode, fundingRatePolicy, source: plan.source, operations: results.length,
     totalBurbotEntities: plan.provenance?.objects.length ?? null,
     counts, existingFound: results.filter((r) => r.target && r.status !== "CREATED").length,
-    verified: results.filter((r) => ["VERIFIED", "CREATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,
-    entities, fileCounts, mappingCounts, reviewCounts, reviewDetails, projectReconciliation, writeBlocker,
+    verified: results.filter((r) => ["VERIFIED", "CREATED", "UPDATED", "EXISTS", "UNCHANGED"].includes(r.status)).length,
+    entities, fileCounts, mappingCounts, reviewCounts, reviewDetails, projectReconciliation, writeBlocker, mapFile: mapSummary,
     fileFailures: fileIssues.length,
     missingReferences: plan.missingReferences.length,
     unsupportedFields: (plan.retainedFields?.length ?? 0) + retainedServices.length
@@ -589,10 +675,12 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       originalValues, sourceOrigins: payload.sourceOrigins ?? payload.conditionOrigins,
       ...(payload.operatorAssignments && { sourceOperatorAssignments: payload.operatorAssignments }),
       sourceLinks, targetLinks: [...new Set(targetLinks)], selectedTargetValues: row.targetFields,
-      conversion: row.conversion, unsupportedFields: row.unsupported, problems: row.problems };
+      conversion: row.conversion, unsupportedFields: row.unsupported, problems: row.problems, warnings: row.warnings };
   });
   return {
     "summary.json": summary,
+    ...(mapMode && { "map-file.updated.json": exportMapFile(mapFile, plan.operations, results),
+      "map-reconciliation.json": { summary: mapSummary, entities: results.filter(({ entityType }) => entityGroups[entityType]) } }),
     ...(mode === "reconcile" && { "project-map.review.json": projectMapReview(projectReconciliation.pendingWrites) }),
     "effective-recruitments.json": { version: 1, source: plan.source, recruitments: plan.effectiveRecruitments ?? [] },
     "mapping-losses.json": { version: 1, source: plan.source, operations: content,
@@ -602,17 +690,18 @@ export async function migrate({ plan, remote, registry, files, mode, uploadLimit
       ...operation, targetFields: mappings.get(operation.id).fields, reconciliation: preflight.get(operation.id),
     })) },
     "conflicts.json": { source: plan.blockingIssues, unmapped: plan.retainedFields, retainedServices,
-      entities: results.filter((row) => row.problems.length || row.unsupported.length) },
+      entities: results.filter(needsReview) },
     "reconciliation.json": [...preflight.values()],
     "execution.json": [...execution.values()],
     "verification.json": results.map((r) => ({
       id: r.id, status: r.status, mappingCompleteness: r.mappingCompleteness, target: r.target, differences: r.fieldDifferences ?? [],
-      problems: r.problems, unsupported: r.unsupported, file: r.file,
+      problems: r.problems, unsupported: r.unsupported, file: r.file, warnings: r.warnings,
+      identityVerified: r.identityVerified, mapBinding: r.mapBinding,
       projectVerification: r.projectVerification, recruitmentReadiness: r.recruitmentReadiness,
     })),
     "issues.json": { version: 1, source: plan.source, unavailableFiles: fileIssues,
       sourceIssues: [...plan.blockingIssues, ...(plan.sourceWarnings ?? [])],
-      operations: results.filter((row) => row.problems.length || row.unsupported.length),
+      operations: results.filter(needsReview),
       unmapped: plan.retainedFields ?? [], retainedServices },
   };
 }

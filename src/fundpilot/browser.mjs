@@ -3,7 +3,8 @@ import { chromium } from "playwright";
 import { diagnostic, MigrationError, normalized, webUrl } from "../migration/support.mjs";
 import { findExistingOperator, findExistingOperatorProject, findExistingRecruitment, findExistingSharedProject,
   identityLists, inspectProjectOwner, operatorControls, operatorPattern, projectOptions, roundControls, roundPattern } from "./identities.mjs";
-import { inspectDetail, linkRoundProject, writeDetail } from "./details.mjs";
+import { inspectDetail, linkRoundProject, updateRound, writeDetail } from "./details.mjs";
+import { findMappedIdentity } from "./map-identities.mjs";
 import { PATH, button, labeled, navigate, numericId, populate, projectTarget, projectTargetFromUrl,
   settled, targetUrl, textControl } from "./page.mjs";
 
@@ -209,6 +210,14 @@ export class FundPilot {
     const { page, origin } = this;
     const mapped = entry?.target;
     try {
+      if (request.mapMode) {
+        const identity = {
+          OPERATOR: ["listOperators", "readOperator"],
+          OPERATOR_PROJECT: ["libraryEntries", "readProjectOwnership"],
+          RECRUITMENT: ["listRecruitments", "readRound"],
+        }[operation.entityType];
+        if (identity) return findMappedIdentity(request, entry, { origin, ...this.identityOptions(...identity) });
+      }
       if (operation.entityType === "OPERATOR") {
         return findExistingOperator(page, payload, { origin, mapped, manualId: request.operatorOverride,
           ...this.identityOptions("listOperators", "readOperator") });
@@ -235,21 +244,32 @@ export class FundPilot {
     }
   }
 
-  async write(request, { lookup, before, observed }) {
+  async write(request, { lookup, entry, before, observed }) {
     const { operation, payload, context } = request;
     const { page, origin } = this;
     const submit = (control) => this.submit(control, before);
     if (operation.entityType === "OPERATOR") {
-      await navigate(page, PATH.newOperator, origin);
+      const existing = request.mapMode && lookup.status === "FOUND_EXACT" ? lookup.target : null;
+      const path = existing ? PATH.editOperator(existing.id) : PATH.newOperator;
+      const url = await navigate(page, path, origin);
+      if (existing && url.pathname.match(operatorPattern)?.[1] !== existing.id) {
+        throw new MigrationError("OPERATOR_IDENTITY_UNCONFIRMED", "The saved operator editor changed before submission.");
+      }
       await operatorControls.name(page).waitFor();
-      await populate(page, operatorControls, payload);
+      if (existing && normalized(await operatorControls.name(page).inputValue()) !== normalized(existing.name)) {
+        throw new MigrationError("OPERATOR_IDENTITY_UNCONFIRMED", "The saved operator changed before submission.");
+      }
+      const fields = existing ? Object.fromEntries(lookup.differences
+        .filter((field) => !lookup.unsupportedUpdate?.includes(field)).map((field) => [field, payload[field]])) : payload;
+      await populate(page, operatorControls, fields);
       await submit(button(page, "Zapisz operatora"));
       const target = targetUrl(page.url(), page, operatorPattern);
-      if (target) await observed({ ...target, scope: "", owned: true });
+      if (!existing && target) await observed({ ...target, scope: "", owned: true });
     } else if (operation.entityType === "OPERATOR_PROJECT") {
       await navigate(page, PATH.library, origin);
       const entries = await projectOptions(page);
-      if (entries.some(({ label }) => normalized(label) === normalized(payload.name))) {
+      const priorIds = new Set(lookup.existingIds ?? []);
+      if (entries.some(({ label, value }) => normalized(label) === normalized(payload.name) && !priorIds.has(value))) {
         throw new MigrationError("PROJECT_IDENTITY_UNCONFIRMED", "The project catalogue changed before submission. Run discovery again.");
       }
       const knownIds = new Set(entries.map(({ value }) => value));
@@ -269,6 +289,7 @@ export class FundPilot {
         (response) => observeProjectResponse(response, origin, payload.name, observe));
       if (!captured) await observe(projectTargetFromUrl(page.url(), origin), { kind: "CREATE_NAVIGATION" });
     } else if (operation.entityType === "RECRUITMENT") {
+      if (request.mapMode && lookup.status === "FOUND_EXACT") return updateRound(page, lookup, request, origin, submit);
       let target = lookup.canContinue ? lookup.target : null;
       if (!target) {
         await navigate(page, PATH.newRound, origin);
@@ -292,7 +313,10 @@ export class FundPilot {
           await observeRound((await responseJson(response))?.redirect);
         });
         await observeRound(page.url());
-        const result = await findExistingRecruitment(page, payload, context.operator.id, {
+        const result = request.mapMode ? await this.lookupInternal(request, {
+          ...entry, ...(pointer && { target: { ...pointer, scope: context.operator.id } }),
+          pending: { existingIds: lookup.existingIds },
+        }) : await findExistingRecruitment(page, payload, context.operator.id, {
           origin, pending: true, project: context.project, mapped: pointer,
         });
         if (result.status !== "FOUND_EXACT" || result.differences.some((field) => field !== "projectId")) {
@@ -303,7 +327,7 @@ export class FundPilot {
       }
       await linkRoundProject(page, target, request, origin, submit);
     } else {
-      await writeDetail(page, request, origin, submit);
+      await writeDetail(page, request, origin, submit, lookup);
     }
   }
 }
